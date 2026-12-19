@@ -289,10 +289,17 @@ interface AppState {
   globalDraft: string;
   toast: Toast | null;
   seq: number;
-  /** Legacy dialog state is never populated: native confirmation is authoritative. */
+  /** 当前显示的应用内主机指纹确认框（null 表示没有待确认的主机） */
   hostKeyPrompt: HostKeyPrompt | null;
+  /** 同时有多台新主机等待确认时排队，逐个显示 */
   hostKeyQueue: HostKeyPrompt[];
+  /** 后端握手请求用户核对指纹（由事件桥接写入） */
+  presentHostKeyPrompt: (prompt: HostKeyPrompt) => void;
+  /** 后端撤销某条确认（超时 / 连接被取消） */
+  removeHostKeyPrompt: (promptId: string) => void;
+  /** 用户在应用内弹窗点击「信任并连接」 */
   confirmHostKey: (promptId?: string) => void;
+  /** 用户在应用内弹窗点击「取消」 */
   dismissHostKey: (promptId?: string) => void;
   // 会话
   upsertSession: (config: SessionConfig) => void;
@@ -594,8 +601,38 @@ export const useAppStore = create<AppState>((set, get) => ({
   seq: 0,
   hostKeyPrompt: null,
   hostKeyQueue: [],
-  confirmHostKey: () => { /* native confirmation cannot be replayed by the renderer */ },
-  dismissHostKey: () => { /* native confirmation cannot be replayed by the renderer */ },
+  presentHostKeyPrompt: (prompt) => {
+    const state = get();
+    if (state.hostKeyPrompt?.id === prompt.id || state.hostKeyQueue.some((p) => p.id === prompt.id)) return;
+    if (!state.hostKeyPrompt) {
+      set({ hostKeyPrompt: prompt });
+      return;
+    }
+    set({ hostKeyQueue: [...state.hostKeyQueue, prompt] });
+  },
+  removeHostKeyPrompt: (promptId) => {
+    const { hostKeyPrompt, hostKeyQueue } = get();
+    if (hostKeyPrompt?.id === promptId) {
+      const [next, ...rest] = hostKeyQueue;
+      set({ hostKeyPrompt: next ?? null, hostKeyQueue: rest });
+    } else if (hostKeyQueue.some((p) => p.id === promptId)) {
+      set({ hostKeyQueue: hostKeyQueue.filter((p) => p.id !== promptId) });
+    }
+  },
+  confirmHostKey: (promptId) => {
+    const { hostKeyPrompt, hostKeyQueue } = get();
+    if (!hostKeyPrompt || (promptId && promptId !== hostKeyPrompt.id)) return;
+    const [next, ...rest] = hostKeyQueue;
+    set({ hostKeyPrompt: next ?? null, hostKeyQueue: rest });
+    void respondHostKey(hostKeyPrompt.id, true);
+  },
+  dismissHostKey: (promptId) => {
+    const { hostKeyPrompt, hostKeyQueue } = get();
+    if (!hostKeyPrompt || (promptId && promptId !== hostKeyPrompt.id)) return;
+    const [next, ...rest] = hostKeyQueue;
+    set({ hostKeyPrompt: next ?? null, hostKeyQueue: rest });
+    void respondHostKey(hostKeyPrompt.id, false);
+  },
 
   upsertSession: (config) => {
     // 改成密钥/agent/免密认证后，旧的密码凭据不再有用，立刻清掉避免长期残留
@@ -731,7 +768,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       const activeId = state.activeId === runtimeId
         ? (panes[focusedPane]?.activeTab ?? panes[focusedPane]?.tabs[0] ?? workspaces[workspaces.length - 1]?.runtimeId ?? null)
         : state.activeId;
-      return { workspaces, activeId, focusedPane, panes };
+      // 这条连接正在等待指纹确认时，标签都关了就别再显示它的确认框
+      const remainingPrompts = [state.hostKeyPrompt, ...state.hostKeyQueue]
+        .filter((p): p is HostKeyPrompt => !!p && p.runtimeId !== runtimeId);
+      return {
+        workspaces, activeId, focusedPane, panes,
+        hostKeyPrompt: remainingPrompts[0] ?? null,
+        hostKeyQueue: remainingPrompts.slice(1),
+      };
     });
     // closed 事件的 IPC 送达可能晚于这里，标记多留几秒再清理，避免迟到事件又触发重连提示
     window.setTimeout(() => closingSessions.delete(runtimeId), 5000);
@@ -1081,6 +1125,66 @@ flushMigrationErrors = () => {
   );
 };
 flushMigrationErrors();
+
+interface HostKeyPromptEvent {
+  id?: unknown;
+  sessionId?: unknown;
+  host?: unknown;
+  port?: unknown;
+  fingerprint?: unknown;
+  changed?: unknown;
+}
+
+/** 回传给后端对当前待确认请求的选择（后端只接受仍在等待的请求 id）。 */
+async function respondHostKey(id: string, accept: boolean) {
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("hostkey_respond", { id, accept });
+  } catch {
+    // 请求已超时或连接已取消，无需处理
+  }
+}
+
+/**
+ * 主机指纹确认事件桥：后端在 SSH 握手需要用户核对指纹时发 ssh://hostkey-prompt，
+ * 前端显示与设置同风格的应用内弹窗，点击后经 hostkey_respond 回传结果。
+ * 浏览器预览（Mock）没有这些事件，直接跳过。
+ */
+function initHostKeyBridge() {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  void (async () => {
+    try {
+      const { listen } = await import("@tauri-apps/api/event");
+      await listen<HostKeyPromptEvent>("ssh://hostkey-prompt", (event) => {
+        const p = event.payload;
+        if (!p || typeof p.id !== "string" || !p.id) return;
+        if (typeof p.sessionId !== "string" || typeof p.host !== "string" || !p.host) return;
+        if (typeof p.fingerprint !== "string" || !p.fingerprint) return;
+        const port = typeof p.port === "number" && Number.isInteger(p.port) ? p.port : 22;
+        const state = useAppStore.getState();
+        const name = state.workspaces.find((w) => w.runtimeId === p.sessionId)?.session.name
+          ?? state.sessions.find((s) => s.id === p.sessionId)?.name
+          ?? p.host;
+        state.presentHostKeyPrompt({
+          id: p.id,
+          runtimeId: p.sessionId,
+          name,
+          host: p.host,
+          port,
+          fingerprint: p.fingerprint,
+          kind: p.changed === true ? "changed" : "new",
+        });
+      });
+      await listen<{ id?: unknown }>("ssh://hostkey-dismiss", (event) => {
+        const id = event.payload?.id;
+        if (typeof id === "string" && id) useAppStore.getState().removeHostKeyPrompt(id);
+      });
+    } catch {
+      // 事件桥不可用时后端请求会超时并拒绝，不会静默信任未知主机
+    }
+  })();
+}
+initHostKeyBridge();
 
 /**
  * 退出程序前主动断开所有会话。

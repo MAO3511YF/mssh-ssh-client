@@ -2,9 +2,13 @@
 //! SSH 四命令参数名与前端一一对应：config / sessionId / data / cols / rows。
 //! SFTP/监控命令为本次补齐的新接口。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -48,25 +52,9 @@ fn native_confirm(title: &str, message: &str) -> bool {
     native_confirm_owned(std::ptr::null_mut(), title, message)
 }
 
-/// 主窗口句柄：作为原生弹窗的 owner，弹窗才会压在主窗口上方并阻止误操作。
-/// webview 还没创建或平台不支持时退回无 owner。
-#[cfg(windows)]
-fn app_owner_hwnd(app: &AppHandle) -> *mut std::ffi::c_void {
-    use tauri::Manager;
-    app.get_webview_window("main")
-        .and_then(|window| window.hwnd().ok())
-        .map(|hwnd| hwnd.0)
-        .unwrap_or(std::ptr::null_mut())
-}
-
 #[cfg(not(windows))]
 fn native_confirm(_title: &str, _message: &str) -> bool {
     false
-}
-
-#[cfg(not(windows))]
-fn app_owner_hwnd(_app: &AppHandle) -> *mut std::ffi::c_void {
-    std::ptr::null_mut()
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -417,39 +405,142 @@ impl EventSink for TauriSink {
         true
     }
 
-    fn confirm_host_key(&self, host: &str, port: u16, fingerprint: &str, changed: bool) -> bool {
-        confirm_host_key_dialog(&self.0, host, port, fingerprint, changed)
+    fn confirm_host_key<'a>(
+        &'a self,
+        session_id: &'a str,
+        host: &'a str,
+        port: u16,
+        fingerprint: &'a str,
+        changed: bool,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        confirm_host_key_future(
+            self.0.clone(),
+            session_id,
+            host,
+            port,
+            fingerprint,
+            changed,
+        )
     }
 }
 
-/// 主机指纹确认弹窗（正式连接与测试连接共用）。弹窗挂在主窗口上并强制置顶，
-/// 避免确认框落在主窗口后面让用户以为连接卡死。
-fn confirm_host_key_dialog(
-    app: &AppHandle,
+/// 主机指纹确认：后端只在握手需要用户核对指纹时发起请求并等待结果，
+/// 前端渲染层只能对已存在的请求回答 yes/no，不能直接要求信任任意主机。
+struct PendingHostKeyPrompt {
+    sender: tokio::sync::oneshot::Sender<bool>,
+}
+
+static HOST_KEY_PROMPTS: LazyLock<Mutex<HashMap<String, PendingHostKeyPrompt>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 用户长时间不处理（例如窗口最小化）时自动取消，避免握手任务永久挂起。
+const HOST_KEY_PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostKeyPromptPayload {
+    id: String,
+    session_id: String,
+    host: String,
+    port: u16,
+    fingerprint: String,
+    changed: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct HostKeyDismissPayload {
+    id: String,
+}
+
+fn next_host_key_prompt_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("hostkey-{nanos:x}-{seq:x}")
+}
+
+/// 通知前端弹应用内确认框并等待用户选择；等待期间不阻塞运行时线程。
+async fn await_host_key_prompt(app: AppHandle, prompt: HostKeyPromptPayload) -> bool {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<bool>();
+    match HOST_KEY_PROMPTS.lock() {
+        Ok(mut prompts) => {
+            prompts.insert(prompt.id.clone(), PendingHostKeyPrompt { sender });
+        }
+        Err(_) => return false,
+    }
+
+    /// 正常回答、超时、连接被取消（future 被 drop）都会走到这里：
+    /// 清掉未回答的挂起项，并通知界面收起对应确认框（已收起时前端忽略）。
+    struct Cleanup {
+        app: AppHandle,
+        id: String,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Ok(mut prompts) = HOST_KEY_PROMPTS.lock() {
+                prompts.remove(&self.id);
+            }
+            let _ = self.app.emit(
+                "ssh://hostkey-dismiss",
+                HostKeyDismissPayload {
+                    id: self.id.clone(),
+                },
+            );
+        }
+    }
+    let _cleanup = Cleanup {
+        app: app.clone(),
+        id: prompt.id.clone(),
+    };
+
+    if app.emit("ssh://hostkey-prompt", prompt).is_err() {
+        return false;
+    }
+    match tokio::time::timeout(HOST_KEY_PROMPT_TIMEOUT, receiver).await {
+        Ok(Ok(accept)) => accept,
+        _ => false,
+    }
+}
+
+fn confirm_host_key_future(
+    app: AppHandle,
+    session_id: &str,
     host: &str,
     port: u16,
     fingerprint: &str,
     changed: bool,
-) -> bool {
-    let title = if changed {
-        "SSH 主机密钥已变化"
-    } else {
-        "首次连接 SSH 主机"
+) -> Pin<Box<dyn Future<Output = bool> + Send + 'static>> {
+    let prompt = HostKeyPromptPayload {
+        id: next_host_key_prompt_id(),
+        session_id: session_id.to_string(),
+        host: host.to_string(),
+        port,
+        fingerprint: fingerprint.to_string(),
+        changed,
     };
-    let message = if changed {
-        format!(
-            "{host}:{port} 的主机密钥与 known_hosts 记录不一致。\n新指纹：{fingerprint}\n\n这可能表示服务器重装，也可能是中间人攻击。仍要信任并继续吗？"
-        )
-    } else {
-        format!(
-            "首次连接 {host}:{port}。\n主机指纹：{fingerprint}\n\n请核对指纹后决定是否信任。"
-        )
-    };
-    native_confirm_owned(app_owner_hwnd(app), title, &message)
+    Box::pin(async move { await_host_key_prompt(app, prompt).await })
 }
 
-/// 测试连接专用：事件静默，但主机指纹确认走与正式连接相同的原生弹窗，
-/// 避免首次测试新主机时只能得到「当前流程不显示确认对话框」而无从下手。
+/// 前端应用内指纹确认框的「信任 / 取消」回传入口。
+#[tauri::command]
+pub fn hostkey_respond(id: String, accept: bool) -> Result<(), String> {
+    let pending = HOST_KEY_PROMPTS
+        .lock()
+        .map_err(|_| "主机指纹确认队列已损坏".to_string())?
+        .remove(&id);
+    match pending {
+        Some(pending) => {
+            let _ = pending.sender.send(accept);
+            Ok(())
+        }
+        None => Err("主机指纹确认已失效（可能已超时或连接已取消）".to_string()),
+    }
+}
+
+/// 测试连接专用：事件静默，但主机指纹确认与正式连接共用同一套应用内确认框。
 struct TestSink(AppHandle);
 
 impl EventSink for TestSink {
@@ -460,8 +551,22 @@ impl EventSink for TestSink {
     fn host_key_prompt_available(&self) -> bool {
         true
     }
-    fn confirm_host_key(&self, host: &str, port: u16, fingerprint: &str, changed: bool) -> bool {
-        confirm_host_key_dialog(&self.0, host, port, fingerprint, changed)
+    fn confirm_host_key<'a>(
+        &'a self,
+        session_id: &'a str,
+        host: &'a str,
+        port: u16,
+        fingerprint: &'a str,
+        changed: bool,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        confirm_host_key_future(
+            self.0.clone(),
+            session_id,
+            host,
+            port,
+            fingerprint,
+            changed,
+        )
     }
 }
 

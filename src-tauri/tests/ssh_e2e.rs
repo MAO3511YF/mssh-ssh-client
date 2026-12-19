@@ -1,6 +1,8 @@
 //! 端到端验证：本地起一个 russh SSH 服务端，走真实的 connect/write/resize/disconnect，
 //! 检查前端三个事件是否按约定发出。
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -94,8 +96,60 @@ impl EventSink for Recorder {
         true
     }
 
-    fn confirm_host_key(&self, _host: &str, _port: u16, _fingerprint: &str, changed: bool) -> bool {
-        if changed { false } else { self.accept_new }
+    fn confirm_host_key<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _host: &'a str,
+        _port: u16,
+        _fingerprint: &'a str,
+        changed: bool,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        let accept = if changed { false } else { self.accept_new };
+        Box::pin(async move { accept })
+    }
+}
+
+/// 模拟前端应用内确认框：握手在这里挂起，等测试里「用户」通过 oneshot 回传选择。
+struct DeferredHostKeySink {
+    gate: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+    seen: tokio::sync::Notify,
+    events: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl EventSink for DeferredHostKeySink {
+    fn status(&self, session_id: &str, _generation: u64, status: &str, message: Option<String>) {
+        self.events.lock().unwrap().push((
+            "status".to_string(),
+            format!("{session_id}:{status}:{}", message.unwrap_or_default()),
+        ));
+    }
+    fn data(&self, _session_id: &str, _generation: u64, _data: &str) {}
+    fn closed(&self, session_id: &str, _generation: u64) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(("closed".to_string(), session_id.to_string()));
+    }
+    fn host_key_prompt_available(&self) -> bool {
+        true
+    }
+    fn confirm_host_key<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _host: &'a str,
+        _port: u16,
+        _fingerprint: &'a str,
+        _changed: bool,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let receiver = {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                *self.gate.lock().unwrap() = Some(sender);
+                self.seen.notify_one();
+                receiver
+            };
+            receiver.await.unwrap_or(false)
+        })
     }
 }
 
@@ -722,6 +776,68 @@ async fn renderer_host_key_flags_cannot_bypass_native_denial() {
     assert!(!sink.has("status", "connected"));
     assert!(std::fs::read_to_string(&known_hosts).unwrap().is_empty());
     shutdown.shutdown("done".into());
+}
+
+#[tokio::test]
+async fn async_host_key_prompt_blocks_until_user_accepts() {
+    let _test_guard = TEST_LOCK.lock().await;
+    let known_hosts = isolate_known_hosts();
+    std::fs::write(&known_hosts, "").unwrap();
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let server_config = Arc::new(russh::server::Config {
+        inactivity_timeout: None,
+        auth_rejection_time: Duration::from_millis(10),
+        auth_rejection_time_initial: Some(Duration::from_millis(10)),
+        keys: vec![key],
+        ..Default::default()
+    });
+    let listener = Box::leak(Box::new(TcpListener::bind("127.0.0.1:0").await.unwrap()));
+    let addr = listener.local_addr().unwrap();
+    let server_impl: &'static mut EchoServer = Box::leak(Box::new(EchoServer));
+    let server = server_impl.run_on_socket(server_config, listener);
+    let shutdown = server.handle();
+    tokio::spawn(server);
+
+    let sink = Arc::new(DeferredHostKeySink {
+        gate: Mutex::new(None),
+        seen: tokio::sync::Notify::new(),
+        events: Arc::new(Mutex::new(Vec::new())),
+    });
+    let task = tokio::spawn(ssh::connect(
+        sink.clone(),
+        config("e2e-hostkey-async", &addr.ip().to_string(), addr.port()),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), sink.seen.notified())
+        .await
+        .expect("握手应请求用户确认指纹");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!task.is_finished(), "用户还没确认时连接不能继续");
+    assert!(
+        std::fs::read_to_string(&known_hosts).unwrap().is_empty(),
+        "用户确认前绝不能写入 known_hosts"
+    );
+
+    let sender = sink.gate.lock().unwrap().take().expect("确认通道应已保存");
+    sender.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("用户确认后连接应完成")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !std::fs::read_to_string(&known_hosts).unwrap().is_empty(),
+        "用户确认后应记录主机指纹"
+    );
+    assert!(
+        sink.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, value)| kind == "status" && value.contains(":connected:")),
+        "确认后应报告 connected：{:?}",
+        sink.events.lock().unwrap()
+    );
+    shutdown.shutdown("test done".into());
 }
 
 #[tokio::test]

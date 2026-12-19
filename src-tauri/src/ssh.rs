@@ -10,7 +10,9 @@
 //! 事件通过 EventSink trait 抽象，Tauri 实现负责 emit，集成测试可以换成记录器。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
@@ -39,14 +41,19 @@ pub trait EventSink: Send + Sync {
     fn status(&self, session_id: &str, generation: u64, status: &str, message: Option<String>);
     fn data(&self, session_id: &str, generation: u64, data: &str);
     fn closed(&self, session_id: &str, generation: u64);
-    fn confirm_host_key(
-        &self,
-        _host: &str,
+
+    /// 主机指纹确认。由前端弹应用内确认框并异步等待用户选择；
+    /// 返回 Future 而不是阻塞线程，等待期间也能响应取消/超时。
+    /// 默认实现直接拒绝：非交互场景不信任未知主机。
+    fn confirm_host_key<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _host: &'a str,
         _port: u16,
-        _fingerprint: &str,
+        _fingerprint: &'a str,
         _changed: bool,
-    ) -> bool {
-        false
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async { false })
     }
 
     fn host_key_prompt_available(&self) -> bool {
@@ -247,6 +254,85 @@ fn mark_closed(sink: &Sink, session_id: &str, generation: u64, closed: &AtomicBo
     sink.status(session_id, generation, "closed", None);
 }
 
+/// 握手超时预算：等待用户确认主机指纹的时间不计入 20 秒握手超时，
+/// 否则用户认真核对指纹超过 20 秒就会被判「连接超时」。
+struct HandshakeBudget {
+    started: std::time::Instant,
+    paused_ms: AtomicU64,
+    pause_started_ms: AtomicU64,
+}
+
+struct PauseGuard<'a> {
+    budget: &'a HandshakeBudget,
+}
+
+impl HandshakeBudget {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            paused_ms: AtomicU64::new(0),
+            pause_started_ms: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+    }
+
+    fn pause(&self) -> PauseGuard<'_> {
+        self.pause_started_ms
+            .store(self.now_ms(), Ordering::SeqCst);
+        PauseGuard { budget: self }
+    }
+
+    fn active_elapsed(&self) -> Duration {
+        let now = self.now_ms();
+        let active = match self.pause_started_ms.load(Ordering::SeqCst) {
+            u64::MAX => 0,
+            started => now.saturating_sub(started),
+        };
+        let paused = self.paused_ms.load(Ordering::SeqCst).saturating_add(active);
+        Duration::from_millis(now.saturating_sub(paused))
+    }
+}
+
+impl Drop for PauseGuard<'_> {
+    fn drop(&mut self) {
+        let now = self.budget.now_ms();
+        let ended = self
+            .budget
+            .pause_started_ms
+            .swap(u64::MAX, Ordering::SeqCst);
+        if ended != u64::MAX {
+            self.budget
+                .paused_ms
+                .fetch_add(now.saturating_sub(ended), Ordering::SeqCst);
+        }
+    }
+}
+
+/// 带可暂停预算的超时等待：超过有效时长返回 None（宿主 future 被 drop）。
+async fn await_handshake<F: Future>(
+    budget: &HandshakeBudget,
+    limit: Duration,
+    future: F,
+) -> Option<F::Output> {
+    tokio::pin!(future);
+    loop {
+        let elapsed = budget.active_elapsed();
+        if elapsed >= limit {
+            return None;
+        }
+        let remaining = limit - elapsed;
+        let slice = remaining.min(Duration::from_millis(200));
+        tokio::select! {
+            biased;
+            out = &mut future => return Some(out),
+            _ = tokio::time::sleep(slice) => {}
+        }
+    }
+}
+
 /// russh 客户端事件处理器。终端 channel 的读半部由独立任务持续排空，
 /// 避免 russh 的有界接收队列塞满后堵住整个会话事件循环。
 pub struct ClientHandler {
@@ -262,6 +348,8 @@ pub struct ClientHandler {
     port: u16,
     /// 主机密钥校验不通过时的具体原因，connect() 失败后取出来给用户看
     reject: Arc<Mutex<Option<String>>>,
+    /// 握手超时预算（等待用户确认指纹时可暂停计时）
+    handshake_budget: Arc<HandshakeBudget>,
 }
 
 fn wildcard_host_matches(pattern: &str, host: &str) -> bool {
@@ -479,9 +567,29 @@ impl Handler for ClientHandler {
         let pk = server_public_key.public_key();
         let fingerprint = pk.fingerprint(HashAlg::Sha256).to_string();
         let target = format!("{}:{}", self.host, self.port);
-        let _known_hosts_guard = KNOWN_HOSTS_IO_LOCK.lock().await;
         let known_hosts = known_hosts_file().map_err(|_| russh::keys::Error::NoHomeDir)?;
-        if revoked_key_matches(&self.host, self.port, &pk, &known_hosts) {
+
+        // 读 known_hosts 与判断都在锁内完成；等待用户确认指纹期间不能一直占着锁，
+        // 否则其它会话的主机密钥校验会全部被卡住。
+        let (revoked, host_has_entries, check) = {
+            let _guard = KNOWN_HOSTS_IO_LOCK.lock().await;
+            if revoked_key_matches(&self.host, self.port, &pk, &known_hosts) {
+                (true, false, Ok(false))
+            } else {
+                let host_has_entries = known_host_keys_path(&self.host, self.port, &known_hosts)
+                    .map(|entries| !entries.is_empty())
+                    .unwrap_or(false);
+                let check = russh::keys::known_hosts::check_known_hosts_path(
+                    &self.host,
+                    self.port,
+                    &pk,
+                    &known_hosts,
+                );
+                (false, host_has_entries, check)
+            }
+        };
+
+        if revoked {
             if let Ok(mut slot) = self.reject.lock() {
                 *slot = Some(format!("主机密钥已被撤销: {target}（{fingerprint}）"));
             }
@@ -489,23 +597,22 @@ impl Handler for ClientHandler {
             return Ok(false);
         }
 
-        let host_has_entries = known_host_keys_path(&self.host, self.port, &known_hosts)
-            .map(|entries| !entries.is_empty())
-            .unwrap_or(false);
-        match russh::keys::known_hosts::check_known_hosts_path(
-            &self.host,
-            self.port,
-            &pk,
-            &known_hosts,
-        ) {
+        match check {
             Ok(true) => Ok(true),
             Ok(false) => {
-                if !self.sink.confirm_host_key(
-                    &self.host,
-                    self.port,
-                    &fingerprint,
-                    host_has_entries,
-                ) {
+                let accepted = {
+                    let _pause = self.handshake_budget.pause();
+                    self.sink
+                        .confirm_host_key(
+                            &self.session_id,
+                            &self.host,
+                            self.port,
+                            &fingerprint,
+                            host_has_entries,
+                        )
+                        .await
+                };
+                if !accepted {
                     // 静默信任等于把首连交给中间人：中止握手，等用户核对指纹后再连
                     if let Ok(mut slot) = self.reject.lock() {
                         *slot = Some(if !self.sink.host_key_prompt_available() {
@@ -520,6 +627,19 @@ impl Handler for ClientHandler {
                     // 一次 closed，避免前端把它当成掉线并自动重连进死循环
                     self.closed.store(true, Ordering::SeqCst);
                     return Ok(false);
+                }
+                // 等待确认期间可能已有其它会话更新过 known_hosts，写回前重新拿锁并复查
+                let _guard = KNOWN_HOSTS_IO_LOCK.lock().await;
+                if matches!(
+                    russh::keys::known_hosts::check_known_hosts_path(
+                        &self.host,
+                        self.port,
+                        &pk,
+                        &known_hosts,
+                    ),
+                    Ok(true)
+                ) {
+                    return Ok(true);
                 }
                 match russh::keys::known_hosts::learn_known_hosts_path(
                     &self.host,
@@ -564,13 +684,23 @@ impl Handler for ClientHandler {
                     return Ok(false);
                 }
 
-                if self
-                    .sink
-                    .confirm_host_key(&self.host, self.port, &fingerprint, true)
-                {
+                let accepted = {
+                    let _pause = self.handshake_budget.pause();
+                    self.sink
+                        .confirm_host_key(
+                            &self.session_id,
+                            &self.host,
+                            self.port,
+                            &fingerprint,
+                            true,
+                        )
+                        .await
+                };
+                if accepted {
                     // 用户在看到新旧指纹、读完警告后明确确认过：替换旧记录再放行。
                     // 注意顺序是先删后写，否则 learn 会把新指纹追加成第二行，
                     // 下次连接时旧行仍会命中并再次报 KeyChanged。
+                    let _guard = KNOWN_HOSTS_IO_LOCK.lock().await;
                     match forget_known_hosts(&self.host, self.port, &pk).and_then(|_| {
                         russh::keys::known_hosts::learn_known_hosts_path(
                             &self.host,
@@ -860,6 +990,7 @@ pub async fn connect(sink: Sink, mut config: SessionConfig) -> Result<()> {
     let closed = Arc::new(AtomicBool::new(false));
     let routing = RoutingState::default();
     let reject: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let handshake_budget = Arc::new(HandshakeBudget::new());
     let handler = ClientHandler {
         sink: sink.clone(),
         session_id: session_id.clone(),
@@ -871,6 +1002,7 @@ pub async fn connect(sink: Sink, mut config: SessionConfig) -> Result<()> {
         host: config.host.clone(),
         port: config.port,
         reject: reject.clone(),
+        handshake_budget: handshake_budget.clone(),
     };
     // 禁用空闲超时并启用 keepalive，避免误杀长连接，同时及时发现半开连接。
     let client_config = Config {
@@ -882,7 +1014,7 @@ pub async fn connect(sink: Sink, mut config: SessionConfig) -> Result<()> {
     };
 
     let mut cancelled_rx = cancel_rx.clone();
-    let result = timeout(CONNECT_TIMEOUT, async {
+    let connect_result = await_handshake(&handshake_budget, CONNECT_TIMEOUT, async {
         tokio::select! {
             biased;
             _ = cancelled_rx.changed() => Ok::<bool, anyhow::Error>(false),
@@ -964,16 +1096,16 @@ pub async fn connect(sink: Sink, mut config: SessionConfig) -> Result<()> {
             } => work,
         }
     })
-    .await
-    .map_err(|_| {
-        anyhow!(
+    .await;
+    let result = match connect_result {
+        Some(result) => result,
+        None => Err(anyhow!(
             "连接 {}:{} 超时（{} 秒内未完成 SSH 握手、认证或 shell 启动）",
             host,
             port,
             CONNECT_TIMEOUT.as_secs()
-        )
-    })
-    .unwrap_or_else(Err);
+        )),
+    };
 
     let _lifecycle = LIFECYCLE_LOCK
         .lock()
@@ -1074,6 +1206,7 @@ pub async fn test_connection(sink: Arc<dyn EventSink>, config: &SessionConfig) -
     let closed = Arc::new(AtomicBool::new(false));
     let routing = RoutingState::default();
     let reject: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let handshake_budget = Arc::new(HandshakeBudget::new());
     let handler = ClientHandler {
         sink: sink.clone(),
         session_id: config.id.clone(),
@@ -1085,6 +1218,7 @@ pub async fn test_connection(sink: Arc<dyn EventSink>, config: &SessionConfig) -
         host: config.host.clone(),
         port: config.port,
         reject: reject.clone(),
+        handshake_budget: handshake_budget.clone(),
     };
     let client_config = Config {
         inactivity_timeout: None,
@@ -1092,7 +1226,7 @@ pub async fn test_connection(sink: Arc<dyn EventSink>, config: &SessionConfig) -
         ..Config::default()
     };
 
-    let result = timeout(CONNECT_TIMEOUT, async {
+    let result = await_handshake(&handshake_budget, CONNECT_TIMEOUT, async {
         let mut handle = client::connect(
             Arc::new(client_config),
             (config.host.as_str(), config.port),
@@ -1110,7 +1244,7 @@ pub async fn test_connection(sink: Arc<dyn EventSink>, config: &SessionConfig) -
         Ok::<(), anyhow::Error>(())
     })
     .await
-    .map_err(|_| {
+    .ok_or_else(|| {
         anyhow!(
             "连接超时（{} 秒内未完成 SSH 握手或认证）",
             CONNECT_TIMEOUT.as_secs()
@@ -1547,5 +1681,25 @@ mod tests {
         assert_eq!(decoder.decode(&[b'a', 0xff, b'b']), "a\u{FFFD}b");
         assert_eq!(decoder.decode(&[0xf0, 0x9f]), "");
         assert_eq!(decoder.decode(&[0x98, 0x80]), "😀");
+    }
+
+    #[tokio::test]
+    async fn handshake_budget_excludes_host_key_confirmation_wait() {
+        let budget = HandshakeBudget::new();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        {
+            let _pause = budget.pause();
+            // 模拟用户阅读指纹：这段时间不该计入 20 秒握手超时
+            tokio::time::sleep(Duration::from_millis(140)).await;
+        }
+        let elapsed = budget.active_elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(30),
+            "正常握手时间不应被抹掉: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(130),
+            "等待用户确认指纹的时间被计入了握手超时: {elapsed:?}"
+        );
     }
 }

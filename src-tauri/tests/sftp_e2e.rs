@@ -2,7 +2,9 @@
 //! 通过 mssh 的 sftp::list 确认子通道数据流正确（不污染终端、不和会话关闭冲突）。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,8 +29,15 @@ impl EventSink for NoopSink {
     fn status(&self, _: &str, _: u64, _: &str, _: Option<String>) {}
     fn data(&self, _: &str, _: u64, _: &str) {}
     fn closed(&self, _: &str, _: u64) {}
-    fn confirm_host_key(&self, _: &str, _: u16, _: &str, _: bool) -> bool {
-        true
+    fn confirm_host_key<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: u16,
+        _: &'a str,
+        _: bool,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async { true })
     }
 }
 

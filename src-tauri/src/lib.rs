@@ -99,6 +99,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::ssh_connect,
             commands::ssh_test,
+            commands::hostkey_respond,
             commands::ssh_write,
             commands::ssh_resize,
             commands::ssh_disconnect,

@@ -16,6 +16,7 @@ import { SettingsDialog } from "./components/SettingsDialog";
 import { Toast } from "./components/Toast";
 import { EmptyState } from "./components/EmptyState";
 import { CloseDialog } from "./components/CloseDialog";
+import { HostKeyDialog } from "./components/HostKeyDialog";
 import { WindowOverlay } from "./components/WindowOverlay";
 import { DeleteFolderDialog, DeleteSessionDialog, RenameDialog } from "./components/LibraryDialogs";
 import {
@@ -48,6 +49,7 @@ export default function App() {
   const workspaces = useAppStore((s) => s.workspaces);
   const activeId = useAppStore((s) => s.activeId);
   const sessions = useAppStore((s) => s.sessions);
+  const hostKeyPrompt = useAppStore((s) => s.hostKeyPrompt);
   useEffect(() => {
     const syncInert = () => {
       const blocked = dialog.kind !== "none" || windowState !== "normal" || !!document.querySelector(".modal-overlay");
@@ -351,6 +353,7 @@ export default function App() {
       )}
       {dialog.kind === "settings" && <SettingsDialog currentId={themeId} onApply={setThemeId} onClose={closeDialog} />}
       {dialog.kind === "close" && <CloseDialog onClose={closeDialog} onQuit={doQuit} onHide={doHide} />}
+      {hostKeyPrompt && <HostKeyDialog />}
       {windowState !== "normal" && <WindowOverlay state={windowState} onRestore={restoreWindow} />}
       <Toast />
     </div>
