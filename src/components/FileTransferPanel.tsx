@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type DragEvent, type MouseEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import {
   ArrowLeft, ArrowRight, ArrowUpFromLine, ArrowDownToLine, Copy, Crosshair, File as FileIcon,
@@ -7,10 +8,15 @@ import {
 import { driver } from "../drivers";
 import { useAppStore } from "../store";
 import { clipboardWriteText } from "../clipboard";
-import { onRemoteCd, requestEditorOpen, sessionCwd } from "../runtime";
+import { currentSessionGeneration, ensureRemoteHome, remoteCwdSnapshot, remoteShell, requestEditorOpen, sessionCwd, subscribeRemoteCwd } from "../runtime";
+import { posixShellPath } from "../shell-path";
+import { remoteWriteKey, serializeRemoteFile, serializeRemoteWrite } from "../remote-write";
+import { useModal } from "../useModal";
 import type { RemoteFileEntry } from "../types";
 
 const LOCAL_CWD_KEY = "mssh.localCwd";
+const MAX_TRANSFER_BYTES = 64 * 1024 * 1024;
+let transferBusy = false;
 
 interface Props {
   host: string;
@@ -24,6 +30,28 @@ interface Item {
   path: string;
   size?: string;
   modified?: string;
+}
+
+interface UploadRequest {
+  name: string;
+  dest: string;
+  generation: number;
+  size?: number;
+  srcPath?: string;
+  data?: string;
+}
+
+interface RenameRequest {
+  side: "local" | "remote";
+  item: Item;
+  name: string;
+  to: string;
+  generation: number;
+}
+
+interface LocalRetry {
+  label: string;
+  run: () => Promise<void>;
 }
 
 interface ContextMenu {
@@ -45,8 +73,32 @@ function bytesToBase64(buf: ArrayBuffer): string {
 }
 
 function joinPath(base: string, name: string): string {
+  if (!base) return name;
   if (base.endsWith("/") || base.endsWith("\\")) return base + name;
-  return base + "/" + name;
+  // 本地 Windows 路径用反斜杠，远程 POSIX 路径用正斜杠：混着写虽然能用，
+  // 但显示在地址栏里不像一个正常路径
+  const windows = /^[a-zA-Z]:/.test(base) || base.includes("\\");
+  return base + (windows ? "\\" : "/") + name;
+}
+
+function isHomePath(path: string): boolean {
+  return path === "~" || path.startsWith("~/") || path.startsWith("~\\");
+}
+
+function normalizeLocalPath(path: string): string {
+  if (/^[a-zA-Z]:$/.test(path)) return `${path}\\`;
+  if (/^[a-zA-Z]:[\\/]/.test(path)) return path.replace(/\//g, "\\");
+  return path;
+}
+
+async function resolveLocalPath(path: string): Promise<string> {
+  const normalized = normalizeLocalPath(path);
+  if (!isHomePath(normalized)) return normalized;
+  const home = normalizeLocalPath(await driver.fsHome());
+  if (!home || isHomePath(home)) return normalized;
+  const separator = home.includes("\\") ? "\\" : "/";
+  const rest = normalized.slice(1).replace(/^[\\/]+/, "").replace(/[\\/]/g, separator);
+  return rest ? joinPath(home, rest) : home;
 }
 
 /**
@@ -61,35 +113,121 @@ function joinPath(base: string, name: string): string {
  * - 但 `\` 在 Windows 本地是路径分隔符，含它的名字会写进子目录 —— 这种直接拒绝，
  *   由调用方提示"文件名不合法，已跳过"，而不是替用户猜一个名字。
  */
-function childName(name: string): string {
-  const base = name.slice(name.lastIndexOf("/") + 1).trim();
-  if (!base || base === "." || base === "..") return "";
+export function isWindowsLocalPath(path: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
+}
+
+export function isSafeWindowsChildName(name: string): boolean {
+  if (!name || name === "." || name === ".." || name !== name.trim()) return false;
+  if (name.endsWith(".") || /[<>:"|?*\x00-\x1f]/.test(name)) return false;
+  const stem = name.split(".")[0].trimEnd().toUpperCase();
+  return !["CON", "PRN", "AUX", "NUL"].includes(stem)
+    && !/^(?:COM|LPT)[1-9¹²³]$/.test(stem);
+}
+
+export function childName(name: string, localBase?: string): string {
+  const base = name.slice(name.lastIndexOf("/") + 1);
+  // Never silently rewrite a server-supplied basename. Leading/trailing spaces
+  // are rejected explicitly, while all other exact characters are preserved.
+  if (!base || base !== base.trim() || base === "." || base === "..") return "";
   if (base.includes("\\") || /[\x00-\x1f]/.test(base)) return "";
+  // Colons and DOS device names remain valid on POSIX servers, but must never
+  // become Windows local components (including single-colon ADS spellings).
+  if (localBase && isWindowsLocalPath(localBase) && !isSafeWindowsChildName(base)) return "";
   return base;
 }
 
-/**
- * 把路径安全地放进远端 shell 命令里。
- *
- * 目录名可能含空格、引号、`;`、`$()` 等元字符，裸拼进 `cd xxx` 就等于让服务器
- * 上的文件名决定执行什么命令。这里用单引号包裹（内部单引号转义成 '\''），
- * 开头的 ~ 保留在引号外以便 shell 展开。
- */
-function shellPath(p: string): string {
-  const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
-  if (p === "~") return "~";
-  if (p.startsWith("~/")) return `~/${quote(p.slice(2))}`;
-  // 绝对路径不会被当成选项；相对路径补 ./ 兜底，避免 -rf 这类名字变形
-  if (p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p)) return quote(p);
-  return quote(`./${p.replace(/^\.\//, "")}`);
+/** Build a locate command only for a shell whose quoting rules are known. */
+export function remoteLocateCommand(
+  shell: string | undefined,
+  dir: string,
+): { command: string } | { error: string } {
+  if (/[\x00-\x1f\x7f-\x9f]/.test(dir)) {
+    return { error: "路径包含控制字符，无法安全定位" };
+  }
+  if (shell === "powershell") {
+    return { command: `Set-Location -LiteralPath '${dir.replace(/'/g, "''")}'` };
+  }
+  if (shell === "posix") {
+    const quoted = posixShellPath(dir);
+    return quoted ? { command: `cd ${quoted}` } : { error: "路径无法安全引用，已取消定位" };
+  }
+  return { error: "无法确认远端 shell（仅支持 POSIX 或 PowerShell），已取消定位" };
+}
+
+export function isLocalAccessDenied(error: unknown): boolean {
+  const message = String(error);
+  return message.includes("本地文件访问授权") && message.includes("取消");
+}
+
+export function filterHiddenNamedItems<T extends { name: string }>(items: T[], showHidden: boolean): T[] {
+  return showHidden ? items : items.filter((item) => !item.name.startsWith("."));
+}
+
+export async function loadRemoteWithRetry<T>(
+  load: () => Promise<T>,
+  isCurrent: () => boolean,
+  attempts = 3,
+  wait: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
+): Promise<T | undefined> {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (!isCurrent()) return undefined;
+    try {
+      return await load();
+    } catch {
+      if (!isCurrent() || attempt + 1 >= attempts) return undefined;
+      await wait(200 * (attempt + 1));
+    }
+  }
+  return undefined;
+}
+
+function isAbsoluteLocalPath(path: string): boolean {
+  return path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(path);
+}
+
+function isAbsoluteRemotePath(path: string): boolean {
+  return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path);
 }
 
 function parentPath(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
+  if (/^[a-zA-Z]:$/.test(path)) return `${path}\\`;
+  if (/^[a-zA-Z]:[\\/]+$/.test(path) || path === "/" || path === "\\" || path === "." || path === "~") return path;
+  const trimmed = path.replace(/[\\/]+$/, "");
   const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-  if (idx <= 0) return trimmed.startsWith("/") ? "/" : "~";
-  return trimmed.slice(0, idx);
+  if (idx < 0) return path.startsWith("/") ? "/" : "~";
+  if (idx === 0) return trimmed[0];
+  const parent = trimmed.slice(0, idx);
+  return /^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent;
 }
+function FileConfirmationDialog({ id, title, children, confirmLabel, onClose, onConfirm }: {
+  id: string;
+  title: string;
+  children: ReactNode;
+  confirmLabel: string;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const ref = useModal<HTMLDivElement>(onClose);
+  return createPortal(
+    <div className="modal-overlay" onPointerDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="modal small" role="dialog" aria-modal="true" aria-labelledby={id} ref={ref}>
+        <div className="modal-head">
+          <div><h2 id={id}>{title}</h2></div>
+          <button className="icon-btn" aria-label="关闭" onClick={onClose}><X size={18} /></button>
+        </div>
+        <div className="modal-body">{children}</div>
+        <div className="modal-foot">
+          <span className="spacer" />
+          <button className="btn secondary" autoFocus onClick={onClose}>取消</button>
+          <button className="btn danger-solid" onClick={onConfirm}>{confirmLabel}</button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
   const writeToWorkspace = useAppStore((s) => s.writeToWorkspace);
   const showToast = useAppStore((s) => s.showToast);
@@ -97,28 +235,73 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
   // 只有会话真正 connected 时后端 SESSIONS 里才有它；未连接就请求会报「会话不存在」
   const connected = useAppStore((s) =>
     s.workspaces.find((w) => w.runtimeId === runtimeId)?.status === "connected");
+  const subscribeShellCwd = useCallback((listener: () => void) => subscribeRemoteCwd(runtimeId, listener), [runtimeId]);
+  const getShellCwdSnapshot = useCallback(() => remoteCwdSnapshot(runtimeId), [runtimeId]);
+  const shellCwd = useSyncExternalStore(subscribeShellCwd, getShellCwdSnapshot, getShellCwdSnapshot);
+  const observedShellRevisionRef = useRef(shellCwd.revision);
 
   const [log, setLog] = useState<string[]>([]);
   const [selected, setSelected] = useState<{ side: "local" | "remote"; item: Item } | null>(null);
   const [menu, setMenu] = useState<ContextMenu | null>(null);
   const [renaming, setRenaming] = useState<{ side: "local" | "remote"; item: Item } | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  const [pendingRename, setPendingRename] = useState<RenameRequest | null>(null);
   const [creating, setCreating] = useState<"local" | "remote" | null>(null);
   const [createValue, setCreateValue] = useState("");
   const [createDir, setCreateDir] = useState(false);
   const [dragOver, setDragOver] = useState<"local" | "remote" | null>(null);
   const [busy, setBusy] = useState(false);
   /** 待确认的删除项：目录会被递归删除，必须先问一次 */
-  const [pendingDelete, setPendingDelete] = useState<{ side: "local" | "remote"; item: Item } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{
+    side: "local" | "remote";
+    item: Item;
+    generation: number;
+  } | null>(null);
+  /** Uploads are create-new by default; collisions wait here for explicit overwrite approval. */
+  const [pendingUploads, setPendingUploads] = useState<UploadRequest[]>([]);
 
   // 两侧的当前目录与历史栈。本地默认落桌面，并记住上次用过的目录
-  const [localCwd, setLocalCwd] = useState<string>(() => localStorage.getItem(LOCAL_CWD_KEY) || "");
-  const [remoteCwd, setRemoteCwd] = useState<string>(".");
+  const [localCwd, setLocalCwd] = useState<string>(() => {
+    const saved = localStorage.getItem(LOCAL_CWD_KEY);
+    return saved && !isHomePath(saved) ? normalizeLocalPath(saved) : "";
+  });
+  const [remoteCwd, setRemoteCwd] = useState<string>(() => sessionCwd.get(runtimeId) ?? "");
   const [localItems, setLocalItems] = useState<Item[]>([]);
   const [remoteItems, setRemoteItems] = useState<Item[]>([]);
   // 地址栏可编辑草稿：两端都显示当前路径，用户可直接输入路径回车/点箭头跳转
-  const [remotePathDraft, setRemotePathDraft] = useState<string>("");
+  const [remotePathDraft, setRemotePathDraft] = useState<string>(() => sessionCwd.get(runtimeId) ?? "");
   const [localPathDraft, setLocalPathDraft] = useState<string>("");
+
+  const remoteCwdRef = useRef(remoteCwd);
+  const shellCwdSeenRef = useRef(sessionCwd.has(runtimeId));
+  const localCwdRef = useRef(localCwd);
+  localCwdRef.current = localCwd;
+  const remoteNavSeq = useRef(0);
+  const remoteLoadSeq = useRef(0);
+  const localLoadSeq = useRef(0);
+  const localNavSeq = useRef(0);
+  const deniedLocalPathsRef = useRef(new Set<string>());
+  const localRetryRef = useRef<LocalRetry | null>(null);
+  const [localRetryLabel, setLocalRetryLabel] = useState<string | null>(null);
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      remoteLoadSeq.current += 1;
+      remoteNavSeq.current += 1;
+    };
+  }, []);
+  const beginTransfer = () => {
+    if (transferBusy) { showToast("已有传输正在进行", "info"); return false; }
+    transferBusy = true;
+    setBusy(true);
+    return true;
+  };
+  const endTransfer = () => {
+    transferBusy = false;
+    setBusy(false);
+  };
 
   const menuRef = useRef<HTMLDivElement>(null);
   const push = useCallback((msg: string) => {
@@ -134,82 +317,197 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
   });
 
   const loadLocal = useCallback(async (path: string) => {
-    try {
-      const list = await driver.fsList(path);
-      setLocalItems(list.map(toItem));
-    } catch (e) {
-      showToast(`读取本地目录失败: ${String(e)}`, "error");
-    }
-  }, [showToast]);
-
-  const loadRemote = useCallback(async (path: string) => {
-    // 会话尚未建立（含断线/重连中）时不发 SFTP 请求，避免刷「会话不存在」错误
-    if (!useAppStore.getState().workspaces.find((w) => w.runtimeId === runtimeId)?.status) return;
-    if (useAppStore.getState().workspaces.find((w) => w.runtimeId === runtimeId)?.status !== "connected") {
-      setRemoteItems([]);
+    const seq = ++localLoadSeq.current;
+    if (deniedLocalPathsRef.current.has(path)) {
+      if (seq === localLoadSeq.current) setLocalItems([]);
       return;
     }
     try {
-      const list = await driver.sftpList(runtimeId, path);
-      setRemoteItems(list.map(toItem));
+      const list = await driver.fsList(path);
+      if (seq === localLoadSeq.current && localCwdRef.current === path) setLocalItems(list.map(toItem));
     } catch (e) {
-      // 采集瞬间会话被断开：静默清空，等下次 connected 自动重载，不再刷错误弹窗
-      setRemoteItems([]);
+      if (seq !== localLoadSeq.current || localCwdRef.current !== path) return;
+      if (isLocalAccessDenied(e)) {
+        deniedLocalPathsRef.current.add(path);
+        showToast("未授权读取该本地目录；点击刷新可重新授权", "error");
+      } else {
+        showToast(`读取本地目录失败: ${String(e)}`, "error");
+      }
     }
+  }, [showToast]);
+
+  const retryLocal = useCallback(async (path: string) => {
+    deniedLocalPathsRef.current.delete(path);
+    try { await driver.fsClearLocalDenial(path, "浏览"); } catch { /* retry still fails closed in the backend */ }
+    await loadLocal(path);
+  }, [loadLocal]);
+
+  const rememberLocalRetry = useCallback((
+    path: string,
+    operation: "读取" | "写入" | "重命名" | "删除",
+    label: string,
+    action: () => Promise<void>,
+  ) => {
+    const retry = {
+      label: `${label}：${path}`,
+      run: async () => {
+        deniedLocalPathsRef.current.delete(path);
+        try { await driver.fsClearLocalDenial(path, operation); } catch { /* backend remains fail-closed */ }
+        await action();
+      },
+    };
+    localRetryRef.current = retry;
+    setLocalRetryLabel(retry.label);
+  }, []);
+
+  const runLocalAccess = useCallback(async <T,>(
+    path: string,
+    operation: "读取" | "写入" | "重命名" | "删除",
+    label: string,
+    action: () => Promise<T>,
+  ): Promise<T> => {
+    try {
+      return await action();
+    } catch (error) {
+      if (isLocalAccessDenied(error)) {
+        rememberLocalRetry(path, operation, label, async () => { await action(); });
+      }
+      throw error;
+    }
+  }, [rememberLocalRetry]);
+
+  const retryLocalAccess = useCallback(async () => {
+    const retry = localRetryRef.current;
+    if (!retry) return;
+    localRetryRef.current = null;
+    setLocalRetryLabel(null);
+    try { await retry.run(); }
+    catch (error) { showToast(`重试失败: ${String(error)}`, "error"); }
+  }, [showToast]);
+
+  const showLocalDirectory = useCallback((path: string) => {
+    // Invalidate both an in-flight navigation validation and an older listing.
+    localNavSeq.current += 1;
+    localLoadSeq.current += 1;
+    localCwdRef.current = path;
+    setLocalCwd(path);
+    setLocalPathDraft(path);
+    setLocalItems([]);
+  }, []);
+
+  const loadRemote = useCallback(async (path: string) => {
+    const seq = ++remoteLoadSeq.current;
+    const status = useAppStore.getState().workspaces.find((w) => w.runtimeId === runtimeId)?.status;
+    if (!path || status !== "connected") {
+      if (seq === remoteLoadSeq.current) setRemoteItems([]);
+      return;
+    }
+    const generation = currentSessionGeneration(runtimeId);
+    const isCurrent = () => aliveRef.current
+      && seq === remoteLoadSeq.current
+      && currentSessionGeneration(runtimeId) === generation
+      && useAppStore.getState().workspaces.find((w) => w.runtimeId === runtimeId)?.status === "connected";
+    const list = await loadRemoteWithRetry(
+      () => driver.sftpList(runtimeId, path, generation),
+      isCurrent,
+    );
+    if (!isCurrent()) return;
+    if (list) setRemoteItems(list.map(toItem));
+    else setRemoteItems([]);
   }, [runtimeId]);
 
-  /**
-   * 统一的远程跳转：接受绝对路径 / ~ / 相对路径（含 ..），交给服务器 canonicalize 校验。
-   * - 目录存在 → 得到真实绝对路径，更新 remoteCwd 与基准并加载；
-   * - 不存在 → 提示并保持原目录，这正是 cd 失败时"不该跳"的语义。
-   */
+  const showRemoteDirectory = useCallback((path: string) => {
+    if (!isAbsoluteRemotePath(path)) return;
+    const changed = remoteCwdRef.current !== path;
+    remoteNavSeq.current += 1;
+    remoteLoadSeq.current += 1;
+    remoteCwdRef.current = path;
+    setRemoteCwd(path);
+    setRemotePathDraft(path);
+    setRemoteItems([]);
+    if (!changed) void loadRemote(path);
+  }, [loadRemote]);
+
+  /** 文件面板自己的浏览跳转，与 shell cwd 分开；相对路径以面板当前目录为基准。 */
   const navigateRemote = useCallback(async (input: string) => {
     const raw = input.trim();
     if (!raw) return;
-    // 相对路径以当前真实目录为基准拼出完整路径；绝对/~ 路径直接交给服务器解析
-    const base = sessionCwd.get(runtimeId) ?? remoteCwd;
-    const candidate = raw.startsWith("/") || raw.startsWith("~")
-      ? raw
-      : (base === "." ? raw : `${base.replace(/\/+$/, "")}/${raw}`);
-    try {
-      const real = await driver.sftpCanonicalize(runtimeId, candidate);
-      sessionCwd.set(runtimeId, real);
-      setRemoteCwd(real);
-      setRemotePathDraft(real);
-    } catch (e) {
-      showToast(`目录不存在或不可访问: ${raw}`, "error");
-      // 输入框回填当前真实路径，避免停留在错误输入上
-      setRemotePathDraft(sessionCwd.get(runtimeId) ?? remoteCwd);
+    const base = remoteCwdRef.current;
+    if (!base && !raw.startsWith("/") && !raw.startsWith("~") && !/^[A-Za-z]:[\\/]/.test(raw)) {
+      showToast("终端目录尚未就绪", "error");
+      return;
     }
-  }, [runtimeId, remoteCwd, showToast]);
+    const absolute = raw.startsWith("/") || raw.startsWith("~") || /^[A-Za-z]:[\\/]/.test(raw);
+    const candidate = absolute
+      ? raw
+      : `${base.replace(/[\\/]+$/, "")}${base.includes("\\") ? "\\" : "/"}${raw}`;
+    const seq = ++remoteNavSeq.current;
+    const generation = currentSessionGeneration(runtimeId);
+    try {
+      const real = await driver.sftpCanonicalize(runtimeId, candidate, generation);
+      if (currentSessionGeneration(runtimeId) !== generation || seq !== remoteNavSeq.current) return;
+      if (useAppStore.getState().workspaces.find((w) => w.runtimeId === runtimeId)?.status !== "connected") return;
+      showRemoteDirectory(real);
+    } catch {
+      if (seq !== remoteNavSeq.current) return;
+      showToast(`目录不存在或不可访问: ${raw}`, "error");
+      setRemotePathDraft(remoteCwdRef.current);
+    }
+  }, [runtimeId, showToast, showRemoteDirectory]);
 
   /** 本地跳转：输入路径（可为绝对/相对/~），用 fsList 校验是目录后才切换 */
   const navigateLocal = useCallback(async (input: string) => {
     const raw = input.trim();
     if (!raw) return;
-    const candidate = raw.startsWith("~") || raw.includes(":") || raw.startsWith("/") || raw.startsWith("\\")
+    const base = localCwdRef.current;
+    const candidate = isHomePath(raw) || raw.includes(":") || raw.startsWith("/") || raw.startsWith("\\")
       ? raw
-      : joinPath(localCwd, raw);
+      : joinPath(base, raw);
+    const seq = ++localNavSeq.current;
     try {
-      await driver.fsList(candidate);
-      setLocalCwd(candidate);
-      setLocalPathDraft(candidate);
-    } catch {
-      showToast(`本地目录不存在或不可访问: ${raw}`, "error");
-      setLocalPathDraft(localCwd);
+      deniedLocalPathsRef.current.delete(candidate);
+      await driver.fsClearLocalDenial(candidate, "浏览");
+      const resolved = await resolveLocalPath(candidate);
+      const list = await driver.fsList(resolved);
+      if (seq !== localNavSeq.current) return;
+      localLoadSeq.current += 1;
+      localCwdRef.current = resolved;
+      setLocalCwd(resolved);
+      setLocalPathDraft(resolved);
+      setLocalItems(list.map(toItem));
+    } catch (e) {
+      if (seq !== localNavSeq.current) return;
+      if (isLocalAccessDenied(e)) {
+        deniedLocalPathsRef.current.add(candidate);
+        showToast("未授权读取该本地目录；点击刷新可重新授权", "error");
+      } else {
+        showToast(`本地目录不存在或不可访问: ${raw}`, "error");
+      }
+      setLocalPathDraft(localCwdRef.current);
     }
-  }, [localCwd, showToast]);
+  }, [showToast]);
 
   useEffect(() => {
-    // 已有记忆目录就直接用；否则动态解析系统桌面（支持改盘符 / OneDrive 重定向）
-    if (localStorage.getItem(LOCAL_CWD_KEY)) return;
+    const saved = localStorage.getItem(LOCAL_CWD_KEY);
+    // 已经是真实绝对路径就直接用；只有旧版本留下的 "~" / "~/xxx" 需要换成绝对路径，
+    // 否则地址栏会一直显示 shell 风格的 ~，在 Windows 上看着不像路径。
+    if (saved && !isHomePath(saved)) return;
     let alive = true;
+    const seq = ++localNavSeq.current;
     (async () => {
       let path = "";
-      try { path = await driver.fsDesktop(); } catch { /* 回落 home */ }
-      if (!path) { try { path = await driver.fsHome(); } catch { /* 保持 ~ */ } }
-      if (alive && path) setLocalCwd(path);
-      else if (alive) setLocalCwd("~");
+      if (saved && isHomePath(saved)) {
+        try { path = await resolveLocalPath(saved); } catch { /* 取不到就按默认落点重新解析 */ }
+      }
+      if (!path || isHomePath(path)) {
+        try { path = normalizeLocalPath(await driver.fsDesktop()); } catch { /* 回落 home */ }
+        if (!path) { try { path = normalizeLocalPath(await driver.fsHome()); } catch { /* 保持空路径 */ } }
+      }
+      if (alive && seq === localNavSeq.current) {
+        localLoadSeq.current += 1;
+        localCwdRef.current = path;
+        setLocalCwd(path);
+      }
     })();
     return () => { alive = false; };
   }, []);
@@ -222,39 +520,62 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
   // 连接就绪后再加载；断线期间清空，重连成功（connected 翻转）时自动重新拉取目录
   useEffect(() => { void loadRemote(remoteCwd); }, [remoteCwd, loadRemote, connected]);
 
-  // 连接首次就绪时，向服务器求证真实 home 绝对路径，作为地址栏显示与相对跳转基准。
-  // 必须用 "~" 而非 "."：SFTP 子系统的 "." 起点可能是根目录 "/"，用它当基准会让
-  // cd wenku 跳到 /wenku（根下）而不是 /home/ubuntu/wenku（home 下）。
+  // 初始目录只认 shell 报告的 pwd；SFTP 的 "." 可能指向根目录，不能拿来猜 shell cwd。
   useEffect(() => {
-    if (!connected || sessionCwd.has(runtimeId)) return;
-    let alive = true;
-    void driver.sftpCanonicalize(runtimeId, "~").then((home) => {
-      if (!alive) return;
-      sessionCwd.set(runtimeId, home);
-      setRemoteCwd(home);
-      setRemotePathDraft(home);
-    }).catch(() => {
-      // 个别服务器不支持 ~ 展开，退回 "."（至少能显示一个真实绝对路径）
-      if (!alive) return;
-      void driver.sftpCanonicalize(runtimeId, ".").then((home) => {
-        if (!alive) return;
-        sessionCwd.set(runtimeId, home);
-        setRemoteCwd(home);
-        setRemotePathDraft(home);
-      }).catch(() => { /* 稍后重连时会再试 */ });
-    });
-    return () => { alive = false; };
-  }, [connected, runtimeId]);
+    if (!connected) {
+      remoteNavSeq.current += 1;
+      remoteLoadSeq.current += 1;
+      remoteCwdRef.current = "";
+      setRemoteCwd("");
+      setRemotePathDraft("");
+      setRemoteItems([]);
+      return;
+    }
+    const known = sessionCwd.get(runtimeId);
+    if (known) {
+      if (remoteCwdRef.current !== known) showRemoteDirectory(known);
+    } else {
+      shellCwdSeenRef.current = false;
+      const seq = ++remoteNavSeq.current;
+      remoteLoadSeq.current += 1;
+      remoteCwdRef.current = "";
+      setRemoteCwd("");
+      setRemotePathDraft("");
+      setRemoteItems([]);
+      let alive = true;
+      void ensureRemoteHome(runtimeId).then((home) => {
+        if (!alive || !home || seq !== remoteNavSeq.current || remoteCwdRef.current) return;
+        showRemoteDirectory(home);
+      });
+      return () => { alive = false; };
+    }
+  }, [connected, runtimeId, showRemoteDirectory]);
 
   // 目录变化时同步两端地址栏草稿（双击进入、返回上级、cd 跟随都会更新）
   useEffect(() => { setRemotePathDraft(remoteCwd); }, [remoteCwd]);
   useEffect(() => { setLocalPathDraft(localCwd); }, [localCwd]);
 
-  // 终端 cd 跟随跳转：开关开启时，远端目录随终端里的 cd 命令同步（经服务器求证真实路径）
+  // useSyncExternalStore 会重放最新快照，避免 shell 输出早于面板 effect 订阅时漏掉首次 cwd。
+  useEffect(() => {
+    observedShellRevisionRef.current = shellCwd.revision;
+    if (!shellCwd.path) return;
+    const firstShellCwd = !shellCwdSeenRef.current;
+    shellCwdSeenRef.current = true;
+    if (preferences.terminalFollowCd || firstShellCwd) showRemoteDirectory(shellCwd.path);
+  }, [shellCwd, preferences.terminalFollowCd, showRemoteDirectory]);
+
+  // 低频 revision 兜底：即使 WebView 调度丢失一次 store 通知，也不会漏掉后续 cd。
   useEffect(() => {
     if (!preferences.terminalFollowCd) return;
-    return onRemoteCd(runtimeId, (arg) => { void navigateRemote(arg); });
-  }, [runtimeId, preferences.terminalFollowCd, navigateRemote]);
+    const sync = () => {
+      const snapshot = remoteCwdSnapshot(runtimeId);
+      if (snapshot.revision === observedShellRevisionRef.current) return;
+      observedShellRevisionRef.current = snapshot.revision;
+      if (snapshot.path) showRemoteDirectory(snapshot.path);
+    };
+    const timer = window.setInterval(sync, 300);
+    return () => window.clearInterval(timer);
+  }, [runtimeId, preferences.terminalFollowCd, showRemoteDirectory]);
 
   useEffect(() => {
     if (!menu) return;
@@ -266,10 +587,11 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
   }, [menu]);
 
   const itemsOf = (side: "local" | "remote") => (side === "local" ? localItems : remoteItems);
+  const visibleItemsOf = (side: "local" | "remote") => filterHiddenNamedItems(itemsOf(side), preferences.showHiddenFiles);
   const cwdOf = (side: "local" | "remote") => (side === "local" ? localCwd : remoteCwd);
   const refresh = (side: "local" | "remote") => {
-    if (side === "local") void loadLocal(localCwd);
-    else void loadRemote(remoteCwd);
+    if (side === "local") void loadLocal(localCwdRef.current);
+    else void loadRemote(remoteCwdRef.current);
   };
 
   const copyText = async (text: string, label: string) => {
@@ -288,14 +610,17 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
 
   const openItem = (side: "local" | "remote", item: Item) => {
     if (item.type !== "dir") return;
-    if (side === "local") setLocalCwd(item.path);
-    else { setRemoteCwd(item.path); sessionCwd.set(runtimeId, item.path); }
+    if (side === "local") showLocalDirectory(item.path);
+    else showRemoteDirectory(item.path);
     setSelected(null);
   };
   const goUp = (side: "local" | "remote") => {
-    const p = parentPath(cwdOf(side));
-    if (side === "local") setLocalCwd(p);
-    else { setRemoteCwd(p); sessionCwd.set(runtimeId, p); }
+    const current = cwdOf(side);
+    if (!current) return;
+    const p = parentPath(current);
+    if (p === current) return; // 已在根上，没有上级可去
+    if (side === "local") showLocalDirectory(p);
+    else showRemoteDirectory(p);
   };
 
   const onContextMenu = (e: MouseEvent, side: "local" | "remote", item: Item | null) => {
@@ -315,34 +640,95 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
     setRenameValue(menu.item.name);
     setMenu(null);
   };
+  const performRename = async (request: RenameRequest, overwrite: boolean) => {
+    const { side, item, name, to } = request;
+    if (side === "remote" && currentSessionGeneration(runtimeId) !== request.generation) {
+      setPendingRename(null);
+      setRenaming(null);
+      showToast("会话已重连，重命名已取消", "error");
+      return;
+    }
+    try {
+      const action = async () => {
+        if (side === "remote") {
+          await driver.sftpRename(runtimeId, item.path, to, request.generation, overwrite);
+        } else {
+          await driver.fsRename(item.path, to, overwrite);
+        }
+        push(`重命名 ${item.name} → ${name}`);
+        refresh(side);
+        setSelected(null);
+      };
+      if (side === "local") await runLocalAccess(item.path, "重命名", "重命名", action);
+      else await action();
+      setPendingRename(null);
+      setRenaming(null);
+    } catch (error) {
+      const message = String(error);
+      if (!overwrite && message.includes("重命名目标已存在")) {
+        setPendingRename(request);
+        setRenaming(null);
+        showToast("重命名目标已存在；如需替换，请明确确认", "info");
+      } else {
+        if (side === "local" && isLocalAccessDenied(error)) {
+          const targetDenied = message.includes("重命名目标授权失败");
+          rememberLocalRetry(
+            targetDenied ? to : item.path,
+            targetDenied ? "写入" : "重命名",
+            "重命名",
+            async () => { await performRename(request, overwrite); },
+          );
+        }
+        showToast(`重命名失败: ${message}`, "error");
+        setRenaming(null);
+      }
+    }
+  };
+
   const commitRename = async () => {
     if (!renaming) return;
     const name = renameValue.trim();
     const old = renaming.item;
     if (!name || name === old.name) { setRenaming(null); return; }
-    if (childName(name) !== name) { showToast("名称不能包含路径分隔符", "error"); return; }
-    const to = joinPath(parentPath(old.path), name);
-    try {
-      if (renaming.side === "remote") await driver.sftpRename(runtimeId, old.path, to);
-      else await driver.fsRename(old.path, to);
-      push(`重命名 ${old.name} → ${name}`);
-      refresh(renaming.side);
-    } catch (e) { showToast(`重命名失败: ${String(e)}`, "error"); }
-    setSelected(null);
-    setRenaming(null);
+    const localBase = renaming.side === "local" ? parentPath(old.path) : undefined;
+    if (childName(name, localBase) !== name) {
+      showToast(localBase && isWindowsLocalPath(localBase)
+        ? "名称包含 Windows 不安全的字符、ADS 或设备名"
+        : "名称不能包含路径分隔符", "error");
+      return;
+    }
+    await performRename({
+      side: renaming.side,
+      item: old,
+      name,
+      to: joinPath(parentPath(old.path), name),
+      generation: renaming.side === "remote" ? currentSessionGeneration(runtimeId) : 0,
+    }, false);
   };
 
   const confirmCreate = async () => {
     if (!creating) return;
     const name = createValue.trim();
     if (!name) { setCreating(null); return; }
-    if (childName(name) !== name) { showToast("名称不能包含路径分隔符", "error"); return; }
+    const localBase = creating === "local" ? localCwdRef.current : undefined;
+    if (childName(name, localBase) !== name) {
+      showToast(localBase && isWindowsLocalPath(localBase)
+        ? "名称包含 Windows 不安全的字符、ADS 或设备名"
+        : "名称不能包含路径分隔符", "error");
+      return;
+    }
+    if (creating === "remote" && !isAbsoluteRemotePath(remoteCwdRef.current)) { showToast("远端目录尚未就绪", "error"); return; }
+    if (creating === "local" && !isAbsoluteLocalPath(localCwdRef.current)) { showToast("本地目录尚未就绪", "error"); return; }
     const full = joinPath(cwdOf(creating), name);
     try {
-      if (creating === "remote") await driver.sftpCreate(runtimeId, full, createDir);
-      else await driver.fsCreate(full, createDir);
-      push(`新建${createDir ? "目录" : "文件"} ${full}`);
-      refresh(creating);
+      const action = async () => {
+        if (creating === "remote") await driver.sftpCreate(runtimeId, full, createDir, currentSessionGeneration(runtimeId));
+        else await driver.fsCreate(full, createDir);
+        push(`新建${createDir ? "目录" : "文件"} ${full}`);
+        refresh(creating);
+      };
+      if (creating === "local") await runLocalAccess(full, "写入", "新建", action);
+      else await action();
     } catch (e) { showToast(`新建失败: ${String(e)}`, "error"); }
     setCreateValue(""); setCreating(null); setMenu(null); setCreateDir(false);
   };
@@ -350,65 +736,154 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
   /** 右键删除只弹确认框：目录是递归删除，误点不可恢复 */
   const askDelete = () => {
     if (!menu?.item) return;
-    setPendingDelete({ side: menu.side, item: menu.item });
+    setPendingDelete({
+      side: menu.side,
+      item: menu.item,
+      generation: menu.side === "remote" ? currentSessionGeneration(runtimeId) : 0,
+    });
     setMenu(null);
   };
 
   const runDelete = async () => {
     if (!pendingDelete) return;
-    const { side, item } = pendingDelete;
+    const { side, item, generation } = pendingDelete;
     setPendingDelete(null);
+    if (side === "remote" && currentSessionGeneration(runtimeId) !== generation) {
+      showToast("会话已重连，删除已取消", "error");
+      return;
+    }
     try {
-      if (side === "remote") await driver.sftpRemove(runtimeId, item.path, item.type === "dir");
-      else await driver.fsRemove(item.path, item.type === "dir");
-      push(`删除 ${item.name}`);
-      refresh(side);
+      const action = async () => {
+        if (side === "remote") await driver.sftpRemove(runtimeId, item.path, item.type === "dir", generation);
+        else await driver.fsRemove(item.path, item.type === "dir");
+        push(`删除 ${item.name}`);
+        refresh(side);
+        setSelected(null);
+      };
+      if (side === "local") await runLocalAccess(item.path, "删除", "删除", action);
+      else await action();
     } catch (e) { showToast(`删除失败: ${String(e)}`, "error"); }
-    setSelected(null);
   };
 
   const locateDir = () => {
     if (!menu?.item || menu.side !== "remote") return;
     const dir = menu.item.type === "dir" ? menu.item.path : parentPath(menu.item.path);
-    // 目录名可能含空格/引号/分号，必须转义后再交给 shell
-    const cmd = `cd ${shellPath(dir)}`;
-    writeToWorkspace(runtimeId, cmd);
-    push(`终端定位到 ${cmd}`);
-    showToast(`已在终端执行 cd`, "success");
+    const result = remoteLocateCommand(remoteShell(runtimeId), dir);
     setMenu(null);
+    if ("error" in result) {
+      showToast(result.error, "error");
+      return;
+    }
+    writeToWorkspace(runtimeId, result.command);
+    push(`终端定位到 ${result.command}`);
+    showToast(`已在终端执行 cd`, "success");
+  };
+
+  /** Uploads never overwrite unless the user confirms the exact destination. */
+  const performUpload = async (request: UploadRequest, overwrite: boolean) => {
+    const safe = childName(request.name);
+    if (!safe || safe !== request.name) {
+      showToast("文件名不合法（不能包含路径分隔符、控制字符或首尾空格），已跳过", "error");
+      return;
+    }
+    if (!isAbsoluteRemotePath(parentPath(request.dest))) {
+      showToast("远端目录尚未就绪", "error");
+      return;
+    }
+    if (currentSessionGeneration(runtimeId) !== request.generation) {
+      showToast("会话已重连，传输已取消", "error");
+      return;
+    }
+    if (!beginTransfer()) return;
+    let readingLocal = false;
+    try {
+      let data = request.data;
+      let size = request.size ?? 0;
+      if (data === undefined) {
+        if (!request.srcPath) throw new Error("上传来源无效");
+        readingLocal = true;
+        const content = await driver.fsRead(request.srcPath);
+        readingLocal = false;
+        data = content.contentBase64;
+        size = content.size;
+      }
+      if (currentSessionGeneration(runtimeId) !== request.generation) throw new Error("会话已重连，传输已取消");
+      if (size > MAX_TRANSFER_BYTES) { showToast("文件超过 64 MB，不上传", "error"); return; }
+      await driver.fsValidateUpload(safe, data);
+      const write = overwrite
+        ? () => driver.sftpWrite(runtimeId, request.dest, data!, request.generation)
+        : () => driver.sftpWriteNew(runtimeId, request.dest, data!, request.generation);
+      await serializeRemoteWrite(remoteWriteKey(runtimeId, request.dest), write);
+      push(`↑ 上传 ${safe} → ${host}:${parentPath(request.dest)}`);
+      showToast(`已上传 ${safe}`, "success");
+      refresh("remote");
+    } catch (e) {
+      if (readingLocal && request.srcPath && isLocalAccessDenied(e)) {
+        rememberLocalRetry(request.srcPath, "读取", "上传读取", async () => {
+          await performUpload(request, overwrite);
+        });
+      }
+      if (!overwrite && String(e).includes("远端文件已存在")) {
+        setPendingUploads((queue) => [...queue, request]);
+        showToast(`远端文件已存在：${request.dest}；请确认是否覆盖`, "info");
+      } else {
+        showToast(`上传失败: ${String(e)}`, "error");
+      }
+    } finally {
+      endTransfer();
+    }
   };
 
   /** 上传：本地文件 -> 远端当前目录 */
   const uploadFile = async (srcPath: string, name: string) => {
-    const safe = childName(name);
-    if (!safe) { showToast(`文件名不合法，已跳过：${name}`, "error"); return; }
-    setBusy(true);
-    try {
-      const content = await driver.fsRead(srcPath);
-      const dest = joinPath(remoteCwd, safe);
-      await driver.sftpWrite(runtimeId, dest, content.contentBase64);
-      push(`↑ 上传 ${safe} → ${host}:${remoteCwd}`);
-      showToast(`已上传 ${safe}`, "success");
-      refresh("remote");
-    } catch (e) { showToast(`上传失败: ${String(e)}`, "error"); }
-    finally { setBusy(false); }
+    const safe = childName(name, parentPath(srcPath));
+    if (!safe) {
+      showToast("文件名不合法（不能包含路径分隔符、控制字符或首尾空格），已跳过", "error");
+      return;
+    }
+    if (!isAbsoluteRemotePath(remoteCwdRef.current)) { showToast("远端目录尚未就绪", "error"); return; }
+    await performUpload({
+      name: safe,
+      srcPath,
+      dest: joinPath(remoteCwdRef.current, safe),
+      generation: currentSessionGeneration(runtimeId),
+    }, false);
   };
 
   /** 下载：远端文件 -> 本地当前目录 */
-  const downloadFile = async (srcPath: string, name: string) => {
+  const downloadFile = async (srcPath: string, name: string, destination?: string) => {
     // 名字来自远端服务器，只取最后一段，避免 ..\..\ 写到目录外
-    const safe = childName(name);
-    if (!safe) { showToast(`文件名不合法，已跳过：${name}`, "error"); return; }
-    setBusy(true);
+    const localBase = destination ? parentPath(destination) : localCwdRef.current;
+    const safe = childName(name, localBase);
+    if (!safe) {
+      showToast("文件名不合法（不能包含路径分隔符、控制字符或首尾空格），已跳过", "error");
+      return;
+    }
+    if (!isAbsoluteLocalPath(localCwdRef.current)) { showToast("本地目录尚未就绪", "error"); return; }
+    const generation = currentSessionGeneration(runtimeId);
+    const dest = destination ?? joinPath(localCwdRef.current, safe);
+    if (!beginTransfer()) return;
+    let writingLocal = false;
     try {
-      const content = await driver.sftpRead(runtimeId, srcPath);
-      const dest = joinPath(localCwd, safe);
-      await driver.fsWrite(dest, content.contentBase64);
+      const content = await serializeRemoteFile(remoteWriteKey(runtimeId, srcPath), () => driver.sftpReadTransfer(runtimeId, srcPath, generation));
+      if (currentSessionGeneration(runtimeId) !== generation) throw new Error("会话已重连，传输已取消");
+      // The backend publishes a complete owner-restricted temp file with an
+      // atomic create-new operation; no fsExists/fsWrite race remains.
+      writingLocal = true;
+      await driver.fsWriteNew(dest, content.contentBase64);
+      writingLocal = false;
       push(`↓ 下载 ${safe} ← ${host}:${parentPath(srcPath)}`);
       showToast(`已下载 ${safe}`, "success");
       refresh("local");
-    } catch (e) { showToast(`下载失败: ${String(e)}`, "error"); }
-    finally { setBusy(false); }
+    } catch (e) {
+      if (writingLocal && isLocalAccessDenied(e)) {
+        rememberLocalRetry(dest, "写入", "下载写入", async () => {
+          await downloadFile(srcPath, safe, dest);
+        });
+      }
+      showToast(`下载失败: ${String(e)}`, "error");
+    }
+    finally { endTransfer(); }
   };
 
   /** 在编辑器打开远端文本文件：编辑器直接用 SFTP 读写这个真实文件，
@@ -423,16 +898,34 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
     e.preventDefault(); setDragOver(null);
     const files = Array.from(e.dataTransfer.files ?? []);
     if (files.length && target === "remote") {
-      files.forEach((f) => {
-        const safe = childName(f.name);
-        if (!safe) { showToast(`文件名不合法，已跳过：${f.name}`, "error"); return; }
-        f.arrayBuffer().then((buf) => {
-          const dest = joinPath(remoteCwd, safe);
-          driver.sftpWrite(runtimeId, dest, bytesToBase64(buf))
-            .then(() => { push(`↑ 上传 ${safe}`); refresh("remote"); })
-            .catch((err) => showToast(`上传失败: ${String(err)}`, "error"));
-        });
-      });
+      const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+      if (totalSize > MAX_TRANSFER_BYTES) {
+        showToast("拖入文件总大小超过 64 MB，已取消", "error");
+        return;
+      }
+      if (!isAbsoluteRemotePath(remoteCwdRef.current)) { showToast("远端目录尚未就绪", "error"); return; }
+      const destDir = remoteCwdRef.current;
+      const generation = currentSessionGeneration(runtimeId);
+      void (async () => {
+        for (const file of files) {
+          const safe = childName(file.name);
+          if (!safe) {
+            showToast("文件名不合法（不能包含路径分隔符、控制字符或首尾空格），已跳过", "error");
+            continue;
+          }
+          if (file.size > MAX_TRANSFER_BYTES) { showToast("文件超过 64 MB，已跳过", "error"); continue; }
+          const dest = joinPath(destDir, safe);
+          try {
+            const buf = await file.arrayBuffer();
+            if (buf.byteLength > MAX_TRANSFER_BYTES) throw new Error("文件超过 64 MB");
+            if (currentSessionGeneration(runtimeId) !== generation) throw new Error("会话已重连，传输已取消");
+            const data = bytesToBase64(buf);
+            await performUpload({ name: safe, dest, generation, size: buf.byteLength, data }, false);
+          } catch (err) {
+            showToast(`上传失败: ${String(err)}`, "error");
+          }
+        }
+      })();
       return;
     }
     const raw = e.dataTransfer.getData("text/x-mssh-file");
@@ -454,7 +947,9 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
     // 后端 sftp/read_dir 会过滤掉 . 与 ..，这里补一行显式的上级目录入口。
     // 与普通目录行保持一致：单击只选中，双击才返回上级——避免误点时整列跳走。
     const parent = parentPath(cwd);
-    const showParent = side === "local" ? cwd !== "~" : cwd !== "." && cwd !== "/" && cwd !== "~";
+    // 盘根 / 远程根都没有可返回的上级
+    const atRoot = !cwd || parent === cwd || /^[a-zA-Z]:[\\/]?$/.test(cwd);
+    const showParent = !atRoot;
     const upRow = showParent ? (
       <button
         key={`${side}-up`}
@@ -470,7 +965,7 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
     return (
       <>
         {upRow}
-        {itemsOf(side).map((f) => (
+        {visibleItemsOf(side).map((f) => (
           <div key={`${side}-${f.path}`}>
             {renaming?.side === side && renaming.item.path === f.path ? (
               <div className="tf-rename">
@@ -524,7 +1019,7 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
               className="tf-path-input"
               value={draft}
               spellCheck={false}
-              placeholder="输入目录路径…"
+              placeholder={side === "remote" && !cwd ? "正在获取终端目录…" : "输入目录路径…"}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") { e.preventDefault(); void navigate(draft); }
@@ -534,7 +1029,10 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
             <button className="tf-path-go" title="跳转到该目录" onClick={() => void navigate(draft)}><ArrowRight size={13} /></button>
             <button className="tf-path-copy-btn" title="复制当前路径" onClick={() => void copyText(cwd, side === "local" ? "本地路径" : "远程路径")}><Copy size={12} /></button>
           </div>
-          <button className="icon-btn tiny tf-refresh" title="刷新" onClick={() => refresh(side)}><RefreshCw size={14} /></button>
+          <button className="icon-btn tiny tf-refresh" title="刷新" onClick={() => {
+            if (side === "local") void retryLocal(localCwdRef.current);
+            else void loadRemote(remoteCwdRef.current);
+          }}><RefreshCw size={14} /></button>
         </div>
         <div className="tf-list">
           {creating === side && (
@@ -575,7 +1073,12 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
         <button className="btn tiny" disabled={selected?.side !== "remote" || busy} onClick={() => selected && void downloadFile(selected.item.path, selected.item.name)}>
           <ArrowDownToLine size={14} /> 下载
         </button>
-        <span className="tf-hint">双击目录进入 · 拖拽文件跨栏传输</span>
+        {localRetryLabel && (
+          <button className="btn tiny secondary" title={localRetryLabel} disabled={busy} onClick={() => void retryLocalAccess()}>
+            <RefreshCw size={14} /> 重试授权
+          </button>
+        )}
+        <span className="tf-hint" title="本地目录可直接浏览；读取文件内容、写入、重命名和删除仍需确认">双击目录进入 · 本地内容/修改需授权</span>
       </div>
       {log.length > 0 && (
         <div className="tf-log">{log.slice(0, 3).map((line, i) => <div key={i}>{line}</div>)}</div>
@@ -621,36 +1124,60 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
         </div>
       )}
 
-      {pendingDelete && (
-        <div className="modal-overlay" onPointerDown={(e) => { if (e.target === e.currentTarget) setPendingDelete(null); }}>
-          <div className="modal small" role="dialog" aria-modal="true">
-            <div className="modal-head">
-              <div><h2>删除{pendingDelete.item.type === "dir" ? "目录" : "文件"}</h2></div>
-              <button className="icon-btn" aria-label="关闭" onClick={() => setPendingDelete(null)}><X size={18} /></button>
-            </div>
-            <div className="modal-body">
-              <p className="confirm-text">
-                确定删除{pendingDelete.side === "remote" ? "远端" : "本地"}的 <b>{pendingDelete.item.name}</b> 吗？
-              </p>
-              <p className="confirm-hint">{pendingDelete.item.path}</p>
-              {pendingDelete.item.type === "dir" && (
-                <p className="confirm-hint">
-                  <b>
-                    {pendingDelete.side === "local"
-                      ? "本地目录会被递归删除，里面的所有内容无法恢复。"
-                      : "远端只能删除空目录；非空目录请先在终端里处理。"}
-                  </b>
-                </p>
-              )}
-            </div>
-            <div className="modal-foot">
-              <span className="spacer" />
-              <button className="btn secondary" onClick={() => setPendingDelete(null)}>取消</button>
-              <button className="btn danger-solid" onClick={() => void runDelete()}><Trash2 size={15} /> 删除</button>
-            </div>
-          </div>
-        </div>
-      )}
+      {pendingRename ? (
+        <FileConfirmationDialog
+          key={`rename-${pendingRename.to}`}
+          id="tf-rename-overwrite-title"
+          title="覆盖重命名目标"
+          confirmLabel="确认覆盖并重命名"
+          onClose={() => setPendingRename(null)}
+          onConfirm={() => { void performRename(pendingRename, true); }}
+        >
+          <p className="confirm-text">目标已经存在，是否用 <b>{pendingRename.item.name}</b> 覆盖它？</p>
+          <p className="confirm-hint">{pendingRename.item.path} → {pendingRename.to}</p>
+          <p className="confirm-hint">默认重命名不会替换已有目录项；只有确认后才会覆盖。</p>
+        </FileConfirmationDialog>
+      ) : pendingDelete ? (
+        <FileConfirmationDialog
+          key={`delete-${pendingDelete.item.path}`}
+          id="tf-delete-title"
+          title={`删除${pendingDelete.item.type === "dir" ? "目录" : "文件"}`}
+          confirmLabel="删除"
+          onClose={() => setPendingDelete(null)}
+          onConfirm={() => { void runDelete(); }}
+        >
+          <p className="confirm-text">
+            确定删除{pendingDelete.side === "remote" ? "远端" : "本地"}的 <b>{pendingDelete.item.name}</b> 吗？
+          </p>
+          <p className="confirm-hint">{pendingDelete.item.path}</p>
+          {pendingDelete.item.type === "dir" && (
+            <p className="confirm-hint">
+              <b>
+                {pendingDelete.side === "local"
+                  ? "本地目录会被递归删除，里面的所有内容无法恢复。"
+                  : "远端只能删除空目录；非空目录请先在终端里处理。"}
+              </b>
+            </p>
+          )}
+        </FileConfirmationDialog>
+      ) : pendingUploads[0] ? (
+        <FileConfirmationDialog
+          key={`upload-${pendingUploads[0].dest}`}
+          id="tf-upload-overwrite-title"
+          title="覆盖远端文件"
+          confirmLabel="覆盖上传"
+          onClose={() => setPendingUploads((queue) => queue.slice(1))}
+          onConfirm={() => {
+            const request = pendingUploads[0];
+            setPendingUploads((queue) => queue.slice(1));
+            void performUpload(request, true);
+          }}
+        >
+          <p className="confirm-text">远端文件已存在，是否覆盖？</p>
+          <p className="confirm-hint">{pendingUploads[0].dest}</p>
+          <p className="confirm-hint">默认上传不会替换现有文件；只有确认后才会覆盖。</p>
+        </FileConfirmationDialog>
+      ) : null}
     </div>
   );
 }

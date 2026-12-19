@@ -76,13 +76,21 @@ const TERM_MINT = {
   "--term-green": "#5fd0a0",
   "--term-selection": "#2f9e74",
 };
+/* 品红主题的终端：浅粉底 + 深色字，和白色主区、淡粉侧栏保持同一调性 */
 const TERM_MAGENTA = {
   ...TERM_LIGHT,
-  "--term-bg": "#1e151a",
-  "--term-fg": "#e6d9df",
-  "--term-cursor": "#ff6fae",
-  "--term-selection": "#b81a55",
-  "--term-magenta": "#f06ab0",
+  "--term-bg": "#fff7fb",
+  "--term-fg": "#3a242e",
+  "--term-cursor": "#c2185b",
+  "--term-selection": "#f2b6d2",
+  "--term-black": "#4a3540",
+  "--term-red": "#c2185b",
+  "--term-green": "#1f9d55",
+  "--term-yellow": "#94650f",
+  "--term-blue": "#2b6cb0",
+  "--term-magenta": "#c2185b",
+  "--term-cyan": "#257f88",
+  "--term-white": "#efe3e9",
 };
 
 /** 中性、克制、operational 的浅色主题（默认） */
@@ -130,11 +138,12 @@ export const themes: ThemePreset[] = [
     id: "magenta",
     name: "品红 · Magenta",
     vars: {
-      "--bg": "#fcf6f9", "--panel": "#ffffff", "--sidebar": "#fbf2f7",
+      // 主区纯白、侧栏极淡粉：拉开层次，品红只作点缀（对标 DawnUI 的白底 + 单一强调色）
+      "--bg": "#ffffff", "--panel": "#ffffff", "--sidebar": "#faf7f9",
       "--card": "#ffffff", "--popover": "#ffffff",
       "--text": "#2b1a22", "--text-2": "#5b4750", "--muted": "#95808a",
-      "--line": "#efdbe4", "--line-soft": "#f7ecf2",
-      "--accent": "#c2185b", "--accent-soft": "#fbe0ec", "--accent-contrast": "#ffffff",
+      "--line": "#efe3e9", "--line-soft": "#f8f2f6",
+      "--accent": "#c2185b", "--accent-soft": "#fbe8f0", "--accent-contrast": "#ffffff",
       "--success": "#1f9d55", "--danger": "#c62828", "--warn": "#d98324",
       "--ui-font-size": "13px", ...TERM_MAGENTA,
     },

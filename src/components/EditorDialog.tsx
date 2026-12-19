@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown, ArrowUp, File as FileIcon, FilePlus2, Folder, Loader2,
-  RefreshCw, Save, Search, Server, Trash2, X,
+  RefreshCw, Search, Server, Trash2, X,
 } from "lucide-react";
 import { useAppStore } from "../store";
 import { driver } from "../drivers";
-import { sessionCwd, takeEditorOpen } from "../runtime";
+import { currentSessionGeneration, ensureRemoteHome, onRemoteCd, sessionCwd, takeEditorOpen } from "../runtime";
 import { DEFAULT_EDITOR_SHORTCUTS, type EditorFile, type EditorShortcutId, type RemoteFileEntry } from "../types";
+import { remoteWriteKey, serializeRemoteFile } from "../remote-write";
 import { useModal } from "../useModal";
 
 interface Props {
@@ -49,51 +50,40 @@ const LANG_EXT: Record<string, string> = {
 /** 远程路径拼接 / 取上级（服务器是 Unix，只认 /） */
 const rjoin = (dir: string, name: string) => `${dir.replace(/\/+$/, "")}/${name}`;
 const rparent = (p: string) => {
-  const s = p.replace(/\/+$/, "");
-  const i = s.lastIndexOf("/");
-  return i <= 0 ? "/" : s.slice(0, i);
+  if (/^[A-Za-z]:[\\/]+$/.test(p) || p === "/" || p === "\\") return p;
+  const s = p.replace(/[\\/]+$/, "");
+  const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  if (i < 0) return p.startsWith("/") ? "/" : p;
+  if (i === 0) return s[0];
+  if (i === 2 && /^[A-Za-z]:/.test(s)) return `${s.slice(0, 2)}\\`;
+  return s.slice(0, i);
 };
 const baseName = (p: string) => p.split("/").pop() || p;
 
-/**
- * 保存到服务器用的文件名：必须是单段。
- * 名字来自用户输入，含分隔符或 .. 时一律拒绝，避免写到预期之外的路径。
- */
-function safeName(name: string): string {
-  const n = name.trim();
-  if (!n || n === "." || n === ".." || n.includes("/") || n.includes("\\") || n.includes("\0")) return "";
-  return n;
-}
-
-/** UTF-8 文本 <-> base64（分块编码，避免大文件时 fromCharCode 参数过多爆栈）。
- *  解码严格按 UTF-8：遇到 GBK 等其它编码返回 null——
- *  否则会把乱码原样写回服务器，等于损坏文件。 */
+/** base64 -> UTF-8 文本（编辑器只读预览，只解码不编码）。
+ *  严格按 UTF-8：遇到 GBK 等其它编码返回 null，避免把乱码显示成错误内容。 */
 function b64ToText(b64: string): string | null {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    // Keep a decoded UTF-8 BOM as U+FEFF so TextEncoder writes the same BOM back.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     return null;
   }
 }
-function textToB64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let bin = "";
-  const CHUNK = 0x8000;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-  }
-  return btoa(bin);
-}
-
 /** 超过这个大小不打开：SFTP 会把整个文件读进内存，几十 MB 的日志会直接卡死界面 */
 const MAX_OPEN_BYTES = 4 * 1024 * 1024;
+const MAX_UNDO_STEPS = 100;
+const MAX_UNDO_BYTES = 16 * 1024 * 1024;
 
 interface RemoteEdit {
   runtimeId: string;
+  /** Path the user opened; retained so a retargeted symlink can be rejected. */
   path: string;
+  /** Canonical target returned by sftp_read, used for the serialized write. */
+  canonicalPath: string;
   text: string;
   /** 上次从服务器读到 / 写回服务器的内容，用来判断是否未保存 */
   disk: string;
@@ -124,6 +114,7 @@ export function EditorDialogContent({ onClose }: Props) {
   const remove = useAppStore((s) => s.deleteEditorFile);
   const workspaces = useAppStore((s) => s.workspaces);
   const preferences = useAppStore((s) => s.preferences);
+  const draftDirHint = useAppStore((s) => s.draftDirResolved);
   const showToast = useAppStore((s) => s.showToast);
 
   const connected = workspaces.filter((w) => w.status === "connected");
@@ -136,14 +127,21 @@ export function EditorDialogContent({ onClose }: Props) {
     if (act?.status === "connected") return act.runtimeId;
     return st.workspaces.find((w) => w.status === "connected")?.runtimeId ?? "";
   });
+  const selectedConnected = workspaces.some((w) => w.runtimeId === runtimeId && w.status === "connected");
+  const runtimeIdRef = useRef(runtimeId);
+  runtimeIdRef.current = runtimeId;
+  const openSeq = useRef(0);
 
-  const [cwd, setCwd] = useState("");
-  const [pathDraft, setPathDraft] = useState("");
+  const [cwd, setCwd] = useState(() => sessionCwd.get(runtimeId) ?? "");
+  const [pathDraft, setPathDraft] = useState(() => sessionCwd.get(runtimeId) ?? "");
   const [entries, setEntries] = useState<RemoteFileEntry[]>([]);
   const [loadingDir, setLoadingDir] = useState(false);
   const [openingPath, setOpeningPath] = useState<string | null>(null);
   // 左栏远程目录沿用「单击选中、双击打开」的规则，和文件面板保持一致，避免误点就换文件
   const [pickedPath, setPickedPath] = useState<string | null>(null);
+
+  const cwdRef = useRef(cwd);
+  const dirSeq = useRef(0);
 
   const [remote, setRemote] = useState<RemoteEdit | null>(kept.remote);
   const [draftId, setDraftId] = useState<string | null>(kept.draftId);
@@ -152,22 +150,29 @@ export function EditorDialogContent({ onClose }: Props) {
   const [query, setQuery] = useState("");
   const [lineInput, setLineInput] = useState("");
   /** 有未保存修改时，切换文件 / 重新加载前的确认 */
-  const [pending, setPending] = useState<null | { kind: "reload" } | { kind: "open"; path: string } | { kind: "new" }>(null);
+  const [pending, setPending] = useState<null | { kind: "reload" } | { kind: "open"; path: string; sid?: string } | { kind: "new" }>(null);
 
   const codeRef = useRef<HTMLTextAreaElement>(null);
   /** 自建撤销栈：textarea 是受控组件，编辑都走 React state，浏览器原生 undo 栈是空的 */
-  const hist = useRef<{ id: string | null; stack: { text: string; sel: [number, number] }[]; index: number; at: number }>({
-    id: null, stack: [], index: -1, at: 0,
-  });
+  const hist = useRef<{
+    id: string | null;
+    baseline: { text: string; sel: [number, number] } | null;
+    stack: { text: string; sel: [number, number] }[];
+    index: number;
+    at: number;
+  }>({ id: null, baseline: null, stack: [], index: -1, at: 0 });
   const suppress = useRef(false);
 
   const draft = drafts.find((d) => d.id === draftId) ?? null;
   const active = remote
-    ? { id: `remote:${remote.path}`, name: baseName(remote.path), language: remote.lang, content: remote.text }
+    ? { id: `remote:${remote.runtimeId}:${remote.path}`, name: baseName(remote.path), language: remote.lang, content: remote.text }
     : draft
       ? { id: draft.id, name: draft.name, language: draft.language, content: draft.content }
       : null;
-  const dirty = !!remote && remote.text !== remote.disk;
+  // 远程文件为只读预览，本地草稿自动落盘：编辑器不再有"未保存"状态
+  const dirty = false;
+  const dirtyRef = useRef(false);
+  dirtyRef.current = false;
   const shortcuts = { ...DEFAULT_EDITOR_SHORTCUTS, ...(preferences.editorShortcuts ?? {}) };
 
   // 未保存内容跨挂载保留（切到命令仓库 tab 再切回来不会丢）
@@ -181,43 +186,81 @@ export function EditorDialogContent({ onClose }: Props) {
   }, [connectedKey, runtimeId]);
 
   const loadDir = useCallback(async (path: string, sid = runtimeId) => {
-    if (!sid) { setEntries([]); return; }
+    const seq = ++dirSeq.current;
+    if (!sid) {
+      setEntries([]);
+      setCwd("");
+      cwdRef.current = "";
+      setPathDraft("");
+      setLoadingDir(false);
+      return;
+    }
     setLoadingDir(true);
     try {
-      const list = await driver.sftpList(sid, path);
+      const generation = currentSessionGeneration(sid);
+      const list = await driver.sftpList(sid, path, generation);
+      if (currentSessionGeneration(sid) !== generation || seq !== dirSeq.current) return;
       // 后端可能把 . / .. 也列出来，编辑器自己画「上级」，过滤掉避免重复
-      setEntries(list.filter((e) => e.name !== "." && e.name !== ".."));
+      setEntries(list.filter((e) => e.name !== "." && e.name !== ".."
+        && (preferences.showHiddenFiles || !e.name.startsWith("."))));
       setCwd(path);
+      cwdRef.current = path;
       setPathDraft(path);
     } catch (e) {
-      showToast(`读取目录失败：${String(e)}`, "error");
+      if (seq === dirSeq.current) showToast(`读取目录失败：${String(e)}`, "error");
     } finally {
-      setLoadingDir(false);
+      if (seq === dirSeq.current) setLoadingDir(false);
     }
-  }, [runtimeId, showToast]);
+  }, [runtimeId, preferences.showHiddenFiles, showToast]);
 
-  // 切服务器：落到终端当前目录（与文件面板共享 sessionCwd），否则向服务器求真实 home
+  // 初始目录只取 shell 确认的 pwd；编辑器后续浏览不会反向改写 sessionCwd。
   useEffect(() => {
-    if (!runtimeId) { setEntries([]); setCwd(""); setPathDraft(""); return; }
+    if (!runtimeId) {
+      dirSeq.current += 1;
+      cwdRef.current = "";
+      setEntries([]);
+      setCwd("");
+      setPathDraft("");
+      setLoadingDir(false);
+      return;
+    }
     const known = sessionCwd.get(runtimeId);
+    cwdRef.current = "";
+    setCwd("");
+    setPathDraft("");
     if (known) { void loadDir(known, runtimeId); return; }
     let alive = true;
-    void driver.sftpCanonicalize(runtimeId, "~")
-      .catch(() => driver.sftpCanonicalize(runtimeId, "."))
-      .then((home) => {
-        if (!alive) return;
-        sessionCwd.set(runtimeId, home);
-        void loadDir(home, runtimeId);
-      })
-      .catch(() => { if (alive) setEntries([]); });
-    return () => { alive = false; };
-  }, [runtimeId, connectedKey, loadDir]);
+    const seq = ++dirSeq.current;
+    cwdRef.current = "";
+    setEntries([]);
+    setCwd("");
+    setPathDraft("");
+    let off = () => {};
+    off = onRemoteCd(runtimeId, (path) => {
+      if (!alive) return;
+      off();
+      void loadDir(path, runtimeId);
+    });
+    void ensureRemoteHome(runtimeId).then((home) => {
+      if (!alive || !home || seq !== dirSeq.current || cwdRef.current) return;
+      void loadDir(home, runtimeId);
+    });
+    return () => {
+      alive = false;
+      off();
+      dirSeq.current += 1;
+    };
+  }, [runtimeId, selectedConnected, loadDir]);
 
   const openRemote = useCallback(async (path: string, sid = runtimeId) => {
     if (!sid) { showToast("请先选择一个已连接的服务器", "error"); return; }
+    const request = ++openSeq.current;
+    const generation = currentSessionGeneration(sid);
     setOpeningPath(path);
     try {
-      const file = await driver.sftpRead(sid, path);
+      const file = await serializeRemoteFile(remoteWriteKey(sid, path), () => driver.sftpRead(sid, path, generation));
+      if (request !== openSeq.current || runtimeIdRef.current !== sid || currentSessionGeneration(sid) !== generation) return;
+      if (dirtyRef.current) { showToast("当前文件有未保存修改，已取消打开", "info"); return; }
       if (!file.isText) { showToast("这是二进制文件，编辑器只能打开文本", "error"); return; }
       if (file.size > MAX_OPEN_BYTES) {
         showToast(`文件 ${(file.size / 1048576).toFixed(1)} MB，超过 4 MB 不打开`, "error");
@@ -229,19 +272,19 @@ export function EditorDialogContent({ onClose }: Props) {
         return;
       }
       setDraftId(null);
-      setRemote({ runtimeId: sid, path, text, disk: text, lang: langOf(path) });
+      setRemote({ runtimeId: sid, path, canonicalPath: file.path || path, text, disk: text, lang: langOf(path) });
       setPending(null);
       // 目录跟到文件所在位置：从文件面板跳进来时，左栏才不是停在某个无关目录
       void loadDir(rparent(path), sid);
     } catch (e) {
-      showToast(`打开失败：${String(e)}`, "error");
+      if (request === openSeq.current && runtimeIdRef.current === sid) showToast(`打开失败：${String(e)}`, "error");
     } finally {
-      setOpeningPath(null);
+      if (request === openSeq.current) setOpeningPath(null);
     }
   }, [runtimeId, showToast, loadDir]);
 
   /** 有未保存修改时先问一句，避免点一下就把改动冲掉 */
-  const guarded = (next: { kind: "reload" } | { kind: "open"; path: string } | { kind: "new" }, run: () => void) => {
+  const guarded = (next: { kind: "reload" } | { kind: "open"; path: string; sid?: string } | { kind: "new" }, run: () => void) => {
     if (dirty) setPending(next);
     else run();
   };
@@ -251,8 +294,10 @@ export function EditorDialogContent({ onClose }: Props) {
   useEffect(() => {
     const req = takeEditorOpen();
     if (!req) return;
+    runtimeIdRef.current = req.runtimeId;
     if (req.runtimeId !== runtimeId) setRuntimeId(req.runtimeId);
-    void openRemote(req.path, req.runtimeId);
+    if (dirtyRef.current) setPending({ kind: "open", path: req.path, sid: req.runtimeId });
+    else void openRemote(req.path, req.runtimeId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -260,61 +305,63 @@ export function EditorDialogContent({ onClose }: Props) {
     if (!runtimeId) return;
     const raw = pathDraft.trim();
     if (!raw) return;
-    const base = cwd || "/";
-    const candidate = raw.startsWith("/") || raw.startsWith("~")
+    const base = cwdRef.current;
+    if (!base && !raw.startsWith("/") && !raw.startsWith("~") && !/^[A-Za-z]:[\\/]/.test(raw)) {
+      showToast("终端目录尚未就绪", "error");
+      return;
+    }
+    const absolute = raw.startsWith("/") || raw.startsWith("~") || /^[A-Za-z]:[\\/]/.test(raw);
+    const candidate = absolute
       ? raw
-      : `${base.replace(/\/+$/, "")}/${raw}`;
+      : `${base.replace(/[\\/]+$/, "")}${base.includes("\\") ? "\\" : "/"}${raw}`;
+    const seq = ++dirSeq.current;
+    const generation = currentSessionGeneration(runtimeId);
     try {
-      const real = await driver.sftpCanonicalize(runtimeId, candidate);
-      sessionCwd.set(runtimeId, real);
+      const real = await driver.sftpCanonicalize(runtimeId, candidate, generation);
+      if (currentSessionGeneration(runtimeId) !== generation || seq !== dirSeq.current) return;
       await loadDir(real);
     } catch {
+      if (seq !== dirSeq.current) return;
       showToast(`目录不存在：${raw}`, "error");
-      setPathDraft(cwd);
+      setPathDraft(cwdRef.current);
     }
   };
 
-  const createDraft = () => {
-    const file: EditorFile = { id: `f-${Date.now()}`, name: "script.sh", language: "Shell", content: "#!/bin/bash\n\n" };
+  /** 新建草稿：按用户选择的后缀决定文件名、语言与初始内容 */
+  const createDraft = (ext: string) => {
+    const language = EXT_LANG[ext] ? EXT_LANG[ext] : "纯文本";
+    const stem = language === "Dockerfile" ? "Dockerfile" : `script.${ext}`;
+    const initial = language === "Shell" ? "#!/bin/bash\n\n" : "";
+    const file: EditorFile = { id: `f-${Date.now()}`, name: stem, language, content: initial };
     upsert(file);
+    openSeq.current += 1;
     setRemote(null);
     setDraftId(file.id);
     setPending(null);
+    setNewExt(null);
   };
 
-  const newScript = () => guarded({ kind: "new" }, createDraft);
-
-  const save = async () => {
-    if (!active) return;
-    if (remote) {
-      const sid = remote.runtimeId;
-      const ok = useAppStore.getState().workspaces.some((w) => w.runtimeId === sid && w.status === "connected");
-      if (!ok) { showToast("服务器已断开，无法写回；内容仍保留在编辑器里", "error"); return; }
-      try {
-        await driver.sftpWrite(sid, remote.path, textToB64(remote.text));
-        setRemote({ ...remote, disk: remote.text });
-        showToast(`已保存 ${remote.path}`, "success");
-        void loadDir(cwd, sid);
-      } catch (e) {
-        showToast(`保存失败：${String(e)}`, "error");
-      }
-      return;
-    }
-    // 草稿：写到当前远程目录，成功后转成远程文件，后续 Ctrl+S 直接写服务器
-    if (!runtimeId || !cwd) { showToast("未连接服务器：内容已作为本地草稿保留", "info"); return; }
-    const name = safeName(active.name);
-    if (!name) { showToast("文件名不合法：不能含 / \\ 或为 . / ..", "error"); return; }
-    const dest = rjoin(cwd, name);
-    try {
-      await driver.sftpWrite(runtimeId, dest, textToB64(active.content));
-      setDraftId(null);
-      setRemote({ runtimeId, path: dest, text: active.content, disk: active.content, lang: active.language });
-      showToast(`已保存到 ${dest}`, "success");
-      void loadDir(cwd);
-    } catch (e) {
-      showToast(`保存失败：${String(e)}`, "error");
-    }
-  };
+  // 新建草稿先弹后缀选择，选定后再真正创建
+  const [newExt, setNewExt] = useState<string | null>(null);
+  const EXT_CHOICES = [
+    { ext: "sh", label: "Shell 脚本" }, { ext: "py", label: "Python" },
+    { ext: "js", label: "JavaScript" }, { ext: "json", label: "JSON" },
+    { ext: "yml", label: "YAML" }, { ext: "md", label: "Markdown" },
+    { ext: "txt", label: "纯文本" },
+  ];
+  const askNewScript = () => guarded({ kind: "new" }, () => setNewExt("sh"));
+  // 后缀选择弹层打开时，ESC 只关闭这一层，不把整扇编辑器一起关掉
+  useEffect(() => {
+    if (newExt === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      setNewExt(null);
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [newExt]);
 
   /** 记录一次内容变更；连续输入（<700ms）合并成一步，撤销时不会一个字符一步 */
   const recordHistory = (text: string, force = false) => {
@@ -324,13 +371,14 @@ export function EditorDialogContent({ onClose }: Props) {
     const h = hist.current;
     if (h.id !== active.id) {
       h.id = active.id;
-      h.stack = [{ text: active.content, sel: [0, 0] }];
-      h.index = 0;
+      h.baseline = { text: active.content, sel: [0, 0] };
+      h.stack = [];
+      h.index = -1;
       h.at = 0;
     }
     const now = Date.now();
     const snap = { text, sel };
-    if (force || now - h.at > 700) {
+    if (force || now - h.at > 700 || h.index < 0) {
       h.stack = h.stack.slice(0, h.index + 1);
       h.stack.push(snap);
       h.index = h.stack.length - 1;
@@ -338,20 +386,19 @@ export function EditorDialogContent({ onClose }: Props) {
       h.stack[h.index] = snap;
     }
     h.at = now;
+    while (h.stack.length > 0 && (
+      h.stack.length > MAX_UNDO_STEPS
+      || h.stack.reduce((sum, step) => sum + step.text.length * 2, 0) > MAX_UNDO_BYTES
+    )) {
+      h.stack.shift();
+      h.index = Math.max(-1, h.index - 1);
+    }
   };
 
   const update = (patch: Partial<{ name: string; language: string; content: string }>, forceHistory = false) => {
-    if (!active) return;
+    if (!active || remote) return; // 远程文件只读预览，任何编辑入口都不改内容
     if (patch.content !== undefined && patch.content !== active.content) recordHistory(patch.content, forceHistory);
-    if (remote) {
-      setRemote({
-        ...remote,
-        text: patch.content ?? remote.text,
-        lang: patch.language ?? remote.lang,
-      });
-    } else if (draft) {
-      upsert({ ...draft, ...patch });
-    }
+    if (draft) upsert({ ...draft, ...patch });
   };
 
   /**
@@ -404,9 +451,9 @@ export function EditorDialogContent({ onClose }: Props) {
 
   const undo = () => {
     const h = hist.current;
-    if (h.index <= 0) { showToast("没有可撤销的操作", "info"); return; }
+    if (!active || h.id !== active.id || !h.baseline || h.index < 0) { showToast("没有可撤销的操作", "info"); return; }
     h.index -= 1;
-    const s = h.stack[h.index];
+    const s = h.index >= 0 ? h.stack[h.index] : h.baseline;
     suppress.current = true;
     update({ content: s.text });
     suppress.current = false;
@@ -415,7 +462,7 @@ export function EditorDialogContent({ onClose }: Props) {
 
   const redo = () => {
     const h = hist.current;
-    if (h.index >= h.stack.length - 1) { showToast("没有可重做的操作", "info"); return; }
+    if (!active || h.id !== active.id || h.index >= h.stack.length - 1) { showToast("没有可重做的操作", "info"); return; }
     h.index += 1;
     const s = h.stack[h.index];
     suppress.current = true;
@@ -568,12 +615,6 @@ export function EditorDialogContent({ onClose }: Props) {
   };
 
   const onCodeKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    // Ctrl/Cmd+S 优先：写回服务器（草稿则落到当前目录）
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s") {
-      e.preventDefault();
-      void save();
-      return;
-    }
     // Tab 永远由编辑器接管：否则按下会把焦点移出输入框
     if (e.key === "Tab") {
       e.preventDefault();
@@ -654,7 +695,7 @@ export function EditorDialogContent({ onClose }: Props) {
 
           <div className="editor-files-head">
             <span>本地草稿</span>
-            <button className="icon-btn tiny" title="新建草稿" onClick={newScript}><FilePlus2 size={15} /></button>
+            <button className="icon-btn tiny" title="新建草稿" onClick={askNewScript}><FilePlus2 size={15} /></button>
           </div>
           <div className="editor-files-list editor-drafts">
             {drafts.length === 0 && <div className="editor-empty">暂无草稿</div>}
@@ -662,7 +703,7 @@ export function EditorDialogContent({ onClose }: Props) {
               <div
                 key={f.id}
                 className={`editor-file-item ${!remote && f.id === draftId ? "active" : ""}`}
-                onClick={() => guarded({ kind: "new" }, () => { setRemote(null); setDraftId(f.id); })}
+                onClick={() => guarded({ kind: "new" }, () => { openSeq.current += 1; setRemote(null); setDraftId(f.id); })}
               >
                 <FileIcon size={13} className="editor-file-icon" />
                 <span>{f.name}</span>
@@ -701,7 +742,7 @@ export function EditorDialogContent({ onClose }: Props) {
             <div className="editor-placeholder">
               <FilePlus2 size={36} strokeWidth={1.3} />
               <p>点击左侧文件打开，或新建一个脚本</p>
-              <button className="btn secondary tiny" onClick={newScript}>新建脚本</button>
+              <button className="btn secondary tiny" onClick={askNewScript}>新建脚本</button>
             </div>
           ) : (
             <>
@@ -723,7 +764,7 @@ export function EditorDialogContent({ onClose }: Props) {
                     {LANGS.map((l) => <option key={l}>{l}</option>)}
                   </select>
                 )}
-                {dirty && <span className="editor-dirty">未保存</span>}
+                {remote && <span className="editor-lang-static">只读预览</span>}
                 <span className="spacer" />
                 {remote && (
                   <button
@@ -734,7 +775,6 @@ export function EditorDialogContent({ onClose }: Props) {
                     <RefreshCw size={13} /> 重新加载
                   </button>
                 )}
-                <button className="btn ghost tiny" onClick={() => void save()}><Save size={13} /> 保存</button>
               </div>
 
               {pending && (
@@ -743,9 +783,17 @@ export function EditorDialogContent({ onClose }: Props) {
                   <button className="btn tiny danger" onClick={() => {
                     const p = pending;
                     setPending(null);
+                    if (remote) {
+                      setRemote({ ...remote, text: remote.disk });
+                      dirtyRef.current = false;
+                    }
                     if (p.kind === "reload" && remote) void openRemote(remote.path, remote.runtimeId);
-                    else if (p.kind === "open") void openRemote(p.path);
-                    else if (p.kind === "new") createDraft();
+                    else if (p.kind === "open") {
+                      runtimeIdRef.current = p.sid ?? runtimeId;
+                      if (p.sid && p.sid !== runtimeId) setRuntimeId(p.sid);
+                      void openRemote(p.path, p.sid);
+                    }
+                    else if (p.kind === "new") setNewExt("sh");
                   }}>放弃修改</button>
                   <button className="btn tiny ghost" onClick={() => setPending(null)}>取消</button>
                 </div>
@@ -792,12 +840,13 @@ export function EditorDialogContent({ onClose }: Props) {
                 ref={codeRef}
                 className="editor-code"
                 value={active.content}
-                onChange={(e) => update({ content: e.target.value })}
+                readOnly={!!remote}
+                onChange={(e) => { if (!remote) update({ content: e.target.value }); }}
                 onKeyDown={onCodeKeyDown}
                 style={{ fontSize: preferences.editorFontSize, tabSize: preferences.editorTabSize }}
                 wrap={preferences.editorWordWrap ? "soft" : "off"}
                 spellCheck={false}
-                placeholder="# 在此输入文件内容…"
+                placeholder={remote ? "只读预览" : "# 在此输入草稿内容…"}
               />
               <div className="editor-status">
                 <span>{active.language}</span>
@@ -819,15 +868,32 @@ export function EditorDialogContent({ onClose }: Props) {
         </span>
         <span className="editor-target">
           {remote
-            ? remote.path
-            : runtimeId && cwd
-              ? rjoin(cwd, active ? (safeName(active.name) || active.name) : "")
-              : "未连接服务器，保存内容只会留在本地草稿"}
+            ? `${remote.path} · 只读预览，请在终端中修改`
+            : draftDirHint
+              ? `草稿自动保存于 ${draftDirHint}`
+              : "草稿自动保存到本地"}
         </span>
         <span className="spacer" />
         <button className="btn secondary" onClick={onClose}>关闭</button>
-        <button className="btn primary" onClick={() => void save()} disabled={!active}><Save size={15} /> 保存</button>
       </div>
+
+      {newExt !== null && (
+        <div className="modal-overlay editor-ext-overlay" onPointerDown={(e) => { if (e.target === e.currentTarget) setNewExt(null); }}>
+          <div className="modal editor-ext-modal" role="dialog" aria-modal="true" aria-labelledby="ext-title">
+            <div className="modal-head">
+              <div><h2 id="ext-title">新建草稿 · 选择文件类型</h2></div>
+              <button className="icon-btn" aria-label="关闭" onClick={() => setNewExt(null)}><X size={18} /></button>
+            </div>
+            <div className="editor-ext-grid">
+              {EXT_CHOICES.map((c, index) => (
+                <button key={c.ext} autoFocus={index === 0} onClick={() => createDraft(c.ext)}>
+                  <code>.{c.ext}</code><span>{c.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

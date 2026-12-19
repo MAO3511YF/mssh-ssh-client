@@ -3,6 +3,8 @@
  * 方便直接在 localhost 里看到最小化 / 最大化 / 关闭 / 隐藏后台的反馈。
  */
 
+import { invoke } from "@tauri-apps/api/core";
+
 export type WindowState = "normal" | "minimized" | "hidden" | "quit";
 
 export function isTauri(): boolean {
@@ -50,17 +52,23 @@ export async function hideWindow(): Promise<boolean> {
 }
 
 export async function quitWindow(): Promise<boolean> {
-  const win = await native();
-  if (!win) return false;
-  await win.destroy();
-  return true;
+  if (!isTauri()) return false;
+  try {
+    await invoke<void>("quit_app");
+    return true;
+  } catch {
+    const win = await native();
+    if (!win) return false;
+    await win.destroy();
+    return true;
+  }
 }
 
 /**
  * 拦截系统级关闭（Alt+F4、任务栏「关闭窗口」、系统关机前的关闭请求），
  * 统一交给应用自己的关闭流程（询问 / 退出 / 隐藏到后台）。
  * 否则系统关闭会直接销毁窗口，前端来不及提示，SSH 会话也被硬生生掐断。
- * 注意：quitWindow 用的是 destroy()，不会触发 closeRequested，不会死循环。
+ * 注意：quitWindow 通过后端 app.exit 退出，不会触发 closeRequested，不会死循环。
  */
 export async function onNativeCloseRequested(handler: () => void): Promise<() => void> {
   const win = await native();

@@ -28,13 +28,15 @@ export function GlobalCommandBar() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const commandHistory = useAppStore((s) => s.commandHistory);
   const clearHistory = useAppStore((s) => s.clearHistory);
-  const idxRef = useRef(0);
+  const idxRef = useRef(commandHistory.length);
   const wrapRef = useRef<HTMLDivElement>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const histRef = useRef<HTMLDivElement>(null);
   const histBtnRef = useRef<HTMLButtonElement>(null);
   const histPopRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => { idxRef.current = commandHistory.length; }, [commandHistory.length]);
 
   const connected = workspaces.filter((w) => w.status === "connected");
   const connectedIds = connected.map((w) => w.runtimeId);
@@ -95,7 +97,7 @@ export function GlobalCommandBar() {
 
   const pickHistory = (cmd: string) => {
     setDraft(cmd);
-    idxRef.current = commandHistory.indexOf(cmd);
+    idxRef.current = commandHistory.lastIndexOf(cmd);
     setHistoryOpen(false);
   };
 
@@ -138,12 +140,14 @@ export function GlobalCommandBar() {
     if (connected.length === 0) { showToast("没有已连接的窗口", "error"); return; }
     if (selectedCount === 0) { showToast("请先选择发送目标", "error"); return; }
     const targets = connected.filter((w) => selectedIdSet.has(w.runtimeId));
-    targets.forEach((w, i) => writeToWorkspace(w.runtimeId, value, { recordHistory: i === 0 }));
-    const serverCount = new Set(targets.map((w) => `${w.session.username}@${w.session.host}:${w.session.port}`)).size;
+    const sentTargets: typeof targets = [];
+    targets.forEach((w, i) => { if (writeToWorkspace(w.runtimeId, value, { recordHistory: i === 0 })) sentTargets.push(w); });
+    if (sentTargets.length === 0) return;
+    const serverCount = new Set(sentTargets.map((w) => `${w.session.username}@${w.session.host}:${w.session.port}`)).size;
     showToast(
-      targets.length === serverCount
+      sentTargets.length === serverCount
         ? `已发送到 ${serverCount} 台服务器`
-        : `已发送到 ${serverCount} 台服务器（${targets.length} 个窗口）`,
+        : `已发送到 ${serverCount} 台服务器（${sentTargets.length} 个窗口）`,
       "success"
     );
     setDraft("");
@@ -309,7 +313,7 @@ export function GlobalCommandBar() {
             )) : <div className="gb-pop-empty">暂无历史命令</div>}
           </div>
           <div className="gb-pop-foot">
-            <span className="gb-pop-summary">历史保存在本机</span>
+            <span className="gb-pop-summary">仅本次运行，不写入磁盘</span>
             <button className="gb-pop-done danger" onClick={() => { clearHistory(); showToast("命令历史已清空", "success"); }}>
               <Trash2 size={13} /> 清空
             </button>
@@ -321,7 +325,7 @@ export function GlobalCommandBar() {
       <input
         className="gb-input"
         value={draft}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => { idxRef.current = commandHistory.length; setDraft(e.target.value); }}
         onKeyDown={onKey}
         placeholder="输入命令，↑/↓ 翻阅历史"
         spellCheck={false}

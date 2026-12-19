@@ -18,7 +18,6 @@ import { EmptyState } from "./components/EmptyState";
 import { CloseDialog } from "./components/CloseDialog";
 import { WindowOverlay } from "./components/WindowOverlay";
 import { DeleteFolderDialog, DeleteSessionDialog, RenameDialog } from "./components/LibraryDialogs";
-import { HostKeyDialog } from "./components/HostKeyDialog";
 import {
   hideWindow, isTauri, minimizeWindow, onNativeCloseRequested, quitWindow, toggleMaximize,
   type WindowState,
@@ -49,27 +48,52 @@ export default function App() {
   const workspaces = useAppStore((s) => s.workspaces);
   const activeId = useAppStore((s) => s.activeId);
   const sessions = useAppStore((s) => s.sessions);
-  // 有未确认的主机指纹时才挂载弹窗：弹窗用 useModal 管理聚焦/ESC，必须在挂载时就有内容
-  const hostKeyPrompt = useAppStore((s) => s.hostKeyPrompt);
+  useEffect(() => {
+    const syncInert = () => {
+      const blocked = dialog.kind !== "none" || windowState !== "normal" || !!document.querySelector(".modal-overlay");
+      document.querySelectorAll<HTMLElement>(".app-body, .global-bar").forEach((element) => { element.inert = blocked; });
+    };
+    syncInert();
+    // File-panel confirmations are portaled outside .app-body. Observe their
+    // mount/unmount so keyboard and pointer users cannot reach the background.
+    const observer = new MutationObserver(syncInert);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      document.querySelectorAll<HTMLElement>(".app-body, .global-bar").forEach((element) => { element.inert = false; });
+    };
+  }, [dialog.kind, windowState]);
 
   const rightRef = useRef<import("react-resizable-panels").ImperativePanelHandle>(null);
   const leftRef = useRef<import("react-resizable-panels").ImperativePanelHandle>(null);
 
+  // 展开/收起动画：只在点击开关的短暂窗口内给面板挂 flex-grow 过渡类。
+  // 库的尺寸通知来自 layout state（不是 CSS 渲染宽度），过渡中途 onResize 不会收到中间值，
+  // 因此这里不会把"恢复宽度"记成动画中间尺寸；动画结束即撤掉类，避免拖拽时产生滞后感。
+  const [animating, setAnimating] = useState<"left" | "right" | "both" | null>(null);
+  const animTimer = useRef<number | null>(null);
+  const animatePanel = (which: "left" | "right", flip: () => void) => {
+    flip();
+    setAnimating(which);
+    if (animTimer.current !== null) window.clearTimeout(animTimer.current);
+    animTimer.current = window.setTimeout(() => { setAnimating(null); animTimer.current = null; }, 240);
+  };
+
   // 右侧监控面板由顶栏按钮控制：折叠状态由面板实例驱动，尺寸变化再回写 store（见 onResize）
   const lastRightSize = useRef(22);
-  const flipRight = () => {
+  const flipRight = () => animatePanel("right", () => {
     const p = rightRef.current;
     if (p?.isCollapsed()) p.resize(lastRightSize.current);
     else p?.collapse();
-  };
+  });
 
   // 左侧栏同监控面板：顶栏按钮控制折叠，尺寸变化回写 store
   const lastLeftSize = useRef(20);
-  const flipLeft = () => {
+  const flipLeft = () => animatePanel("left", () => {
     const p = leftRef.current;
     if (p?.isCollapsed()) p.resize(lastLeftSize.current);
     else p?.collapse();
-  };
+  });
 
   const closeDialog = () => setDialog({ kind: "none" });
   const activeWs = workspaces.find((w) => w.runtimeId === activeId) ?? null;
@@ -121,7 +145,15 @@ export default function App() {
     });
     return () => { disposed = true; unlisten?.(); };
   }, []);
-  const restoreWindow = () => setWindowState("normal");
+  const restoreWindow = () => {
+    if (windowState === "quit") { window.location.reload(); return; }
+    setWindowState("normal");
+  };
+
+  // 启动时加载磁盘草稿（本地草稿现在真正落盘，不再只存内存）
+  useEffect(() => {
+    void useAppStore.getState().hydrateDrafts();
+  }, []);
 
   // 启动时恢复左右面板状态（面板实例有时要等一帧才就绪）
   useEffect(() => {
@@ -144,13 +176,14 @@ export default function App() {
       const target = e.target as HTMLElement | null;
       const typing = !!target?.closest("input, textarea, select, .xterm");
       const modalOpen = !!document.querySelector(".modal-overlay");
-      if (matchShortcut(e, prefs.newConnection)) {
+      const modified = e.ctrlKey || e.metaKey || e.altKey;
+      if (modified && matchShortcut(e, prefs.newConnection)) {
         if (modalOpen) return;
         e.preventDefault();
         setDialog({ kind: "new" });
         return;
       }
-      if (matchShortcut(e, prefs.search)) {
+      if (modified && matchShortcut(e, prefs.search)) {
         if (modalOpen) return;
         e.preventDefault();
         setDialog({ kind: "tools", tab: "commands" });
@@ -196,7 +229,7 @@ export default function App() {
               if (size >= 1) lastLeftSize.current = size;
               setLeftCollapsed(size < 1);
             }}
-            className="pg-side"
+            className={`pg-side ${animating === "left" || animating === "both" ? "panel-animating" : ""}`}
           >
             <Sidebar
               onNew={() => setDialog({ kind: "new" })}
@@ -271,7 +304,7 @@ export default function App() {
               if (size >= 1) lastRightSize.current = size;
               setRightCollapsed(size < 1);
             }}
-            className="pg-monitor"
+            className={`pg-monitor ${animating === "right" || animating === "both" ? "panel-animating" : ""}`}
           >
             <MonitorPanel
               sessionId={activeWs?.runtimeId ?? null}
@@ -318,8 +351,6 @@ export default function App() {
       )}
       {dialog.kind === "settings" && <SettingsDialog currentId={themeId} onApply={setThemeId} onClose={closeDialog} />}
       {dialog.kind === "close" && <CloseDialog onClose={closeDialog} onQuit={doQuit} onHide={doHide} />}
-      {/* 首次连接的主机指纹确认：不确认就不写 known_hosts */}
-      {hostKeyPrompt && <HostKeyDialog />}
       {windowState !== "normal" && <WindowOverlay state={windowState} onRestore={restoreWindow} />}
       <Toast />
     </div>

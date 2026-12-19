@@ -127,19 +127,21 @@ fn parse_gpu(output: &str) -> Option<GpuInfo> {
     }
     let num = |s: &str| -> Option<f64> {
         let s = s.split_whitespace().next().unwrap_or("");
-        if s.is_empty() || s == "[N/A]" || s == "N/A" { None } else { s.parse::<f64>().ok() }
+        if s.is_empty() || s == "[N/A]" || s == "N/A" {
+            None
+        } else {
+            s.parse::<f64>().ok()
+        }
     };
     let utilization = num(f.get(1).copied().unwrap_or(""))?;
     let mem_used = num(f.get(2).copied().unwrap_or(""))?;
     let mem_total = num(f.get(3).copied().unwrap_or(""))?;
     let temperature = f.get(4).and_then(|s| num(s));
-    let power = f.get(5).and_then(|s| num(s)).map(|w| {
-        // nvidia-smi 的 power.draw 单位固定是 W，但旧版可能带 "W" 后缀已被 num 去掉
-        w
-    });
+    // nvidia-smi 的 power.draw 单位固定为 W，旧版可能带的 W 后缀已由 num 去掉
+    let power = f.get(5).and_then(|s| num(s));
     Some(GpuInfo {
         name: name.to_string(),
-        utilization: utilization.min(100.0).max(0.0),
+        utilization: utilization.clamp(0.0, 100.0),
         mem_used,
         mem_total,
         temperature,
@@ -149,6 +151,13 @@ fn parse_gpu(output: &str) -> Option<GpuInfo> {
 
 /// 采集一次完整快照
 pub async fn collect(session_id: &str) -> Result<MonitorSnapshot> {
+    collect_generation(session_id, 0).await
+}
+
+pub async fn collect_generation(
+    session_id: &str,
+    expected_generation: u64,
+) -> Result<MonitorSnapshot> {
     // 保留一位小数的统一取整函数
     let r1 = |v: f64| (v * 10.0).round() / 10.0;
     // 一次拉取所有需要的静态信息；用 ';' 分隔避免 && 因某条命令失败中断
@@ -161,7 +170,7 @@ pub async fn collect(session_id: &str) -> Result<MonitorSnapshot> {
         "echo __DF__; df -kP 2>/dev/null; ",
         "echo __NETDEV__; cat /proc/net/dev 2>/dev/null; ",
         // 用 netstat 统一格式（ss 的输出列布局不同，旧代码按 netstat 解析 ss 会全部落空）
-        "echo __NETSTAT__; (netstat -tan 2>/dev/null || ss -tan 2>/dev/null); ",
+        "echo __NETSTAT__; (netstat -tan 2>/dev/null || ss -tan 2>/dev/null) | head -200; ",
         // 关键：ps 的 PID 列右对齐带前导空格，解析侧必须用 split_whitespace 而非 splitn
         "echo __PS__; ps -eo pid,user,pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -40; ",
         "echo __DISKSTATS__; cat /proc/diskstats 2>/dev/null | head -40; ",
@@ -170,7 +179,7 @@ pub async fn collect(session_id: &str) -> Result<MonitorSnapshot> {
         "echo __END__"
     );
 
-    let raw = ssh::exec_capture(session_id, cmd)
+    let raw = ssh::exec_capture_generation(session_id, expected_generation, cmd)
         .await
         .with_context(|| "采集远程系统信息失败")?;
 
@@ -179,28 +188,28 @@ pub async fn collect(session_id: &str) -> Result<MonitorSnapshot> {
     let mut current: &str = "";
     let mut buf = String::new();
     for line in raw.lines() {
-        if let Some(key) = line.strip_prefix("__") {
-            if let Some(key) = key.strip_suffix("__") {
-                if !current.is_empty() {
-                    sections.insert(current, std::mem::take(&mut buf));
-                }
-                current = match key {
-                    "UPTIME" => "UPTIME",
-                    "LOAD" => "LOAD",
-                    "CPUINFO" => "CPUINFO",
-                    "STAT" => "STAT",
-                    "MEM" => "MEM",
-                    "DF" => "DF",
-                    "NETDEV" => "NETDEV",
-                    "NETSTAT" => "NETSTAT",
-                    "PS" => "PS",
-                    "DISKSTATS" => "DISKSTATS",
-                    "GPU" => "GPU",
-                    "END" => "END",
-                    _ => current,
-                };
-                continue;
+        if let Some(key) = line.strip_prefix("__")
+            && let Some(key) = key.strip_suffix("__")
+        {
+            if !current.is_empty() {
+                sections.insert(current, std::mem::take(&mut buf));
             }
+            current = match key {
+                "UPTIME" => "UPTIME",
+                "LOAD" => "LOAD",
+                "CPUINFO" => "CPUINFO",
+                "STAT" => "STAT",
+                "MEM" => "MEM",
+                "DF" => "DF",
+                "NETDEV" => "NETDEV",
+                "NETSTAT" => "NETSTAT",
+                "PS" => "PS",
+                "DISKSTATS" => "DISKSTATS",
+                "GPU" => "GPU",
+                "END" => "END",
+                _ => current,
+            };
+            continue;
         }
         if !current.is_empty() {
             buf.push_str(line);
@@ -221,8 +230,17 @@ pub async fn collect(session_id: &str) -> Result<MonitorSnapshot> {
     let load = sections
         .get("LOAD")
         .and_then(|s| {
-            let f: Vec<f64> = s.split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect();
-            if f.len() == 3 { Some([f[0], f[1], f[2]]) } else { None }
+            let f: Vec<f64> = s
+                .split_whitespace()
+                .take(3)
+                .filter_map(|x| x.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .collect();
+            if f.len() == 3 {
+                Some([f[0], f[1], f[2]])
+            } else {
+                None
+            }
         })
         .unwrap_or([0.0, 0.0, 0.0]);
 
@@ -239,10 +257,13 @@ pub async fn collect(session_id: &str) -> Result<MonitorSnapshot> {
     let disk1 = sections.get("DISKSTATS").cloned().unwrap_or_default();
     sleep(Duration::from_millis(400)).await;
     // 一次 exec 取回三项，减少子通道往返（分开取会叠加 3 次 RTT）
-    let second = ssh::exec_capture(
+    let second = ssh::exec_capture_generation(
         session_id,
+        expected_generation,
         "echo __STAT__; cat /proc/stat 2>/dev/null; echo __NETDEV__; cat /proc/net/dev 2>/dev/null; echo __DISK__; cat /proc/diskstats 2>/dev/null",
-    ).await.unwrap_or_default();
+    )
+    .await
+    .with_context(|| "采集第二次远程样本失败")?;
     let (stat2, net2, disk2) = split_second_sample(&second);
 
     let cpu_pct = match (cpu_ticks(&stat1), cpu_ticks(&stat2)) {
@@ -306,7 +327,11 @@ pub async fn collect(session_id: &str) -> Result<MonitorSnapshot> {
             continue;
         }
         let fs = f[0];
-        if fs.contains("tmpfs") || fs.contains("devtmpfs") || fs.contains("squashfs") || fs == "udev" {
+        if fs.contains("tmpfs")
+            || fs.contains("devtmpfs")
+            || fs.contains("squashfs")
+            || fs == "udev"
+        {
             continue;
         }
         let total = f[1].parse::<u64>().unwrap_or(0) / 1024 / 1024;
@@ -331,11 +356,16 @@ pub async fn collect(session_id: &str) -> Result<MonitorSnapshot> {
         if f.len() < 5 {
             continue;
         }
+        let cpu = f[2].parse::<f64>().unwrap_or(0.0);
+        let mem = f[3].parse::<f64>().unwrap_or(0.0);
+        if !cpu.is_finite() || !mem.is_finite() {
+            continue;
+        }
         processes.push(ProcessEntry {
             pid: f[0].parse().unwrap_or(0),
             user: f[1].to_string(),
-            cpu: f[2].parse().unwrap_or(0.0),
-            mem: f[3].parse().unwrap_or(0.0),
+            cpu,
+            mem,
             // 第 5 段起是命令名，可能含空格，全部拼回来
             command: f[4..].join(" "),
         });
@@ -347,26 +377,53 @@ pub async fn collect(session_id: &str) -> Result<MonitorSnapshot> {
     let empty_str = String::new();
     let netstat_raw = sections.get("NETSTAT").unwrap_or(&empty_str);
     // 自动识别 netstat 还是 ss：netstat 表头含 "Proto"，ss 表头含 "State"
-    let is_ss = netstat_raw.lines().next().map(|l| l.trim_start().starts_with("State")).unwrap_or(false);
+    let is_ss = netstat_raw
+        .lines()
+        .next()
+        .map(|l| l.trim_start().starts_with("State"))
+        .unwrap_or(false);
     for line in netstat_raw.lines().skip(if is_ss { 1 } else { 2 }) {
         let f: Vec<&str> = line.split_whitespace().collect();
         if is_ss {
             // ss -tan: State Recv-Q Send-Q Local:Port Peer:Port [Process]
-            if f.len() < 4 { continue; }
+            if f.len() < 4 {
+                continue;
+            }
             let state = f[0];
-            if !matches!(state, "LISTEN" | "ESTAB" | "TIME-WAIT" | "CLOSE-WAIT" | "SYN-SENT" | "SYN-RECV" | "FIN-WAIT-1" | "FIN-WAIT-2" | "LAST-ACK" | "CLOSING") {
+            if !matches!(
+                state,
+                "LISTEN"
+                    | "ESTAB"
+                    | "TIME-WAIT"
+                    | "CLOSE-WAIT"
+                    | "SYN-SENT"
+                    | "SYN-RECV"
+                    | "FIN-WAIT-1"
+                    | "FIN-WAIT-2"
+                    | "LAST-ACK"
+                    | "CLOSING"
+            ) {
                 continue;
             }
             connections.push(NetConnection {
-                proto: if f[2].contains(':') && f[2].chars().filter(|&c| c == ':').count() > 1 { "tcp6" } else { "tcp" }.to_string(),
+                proto: if f[2].contains(':') && f[2].chars().filter(|&c| c == ':').count() > 1 {
+                    "tcp6"
+                } else {
+                    "tcp"
+                }
+                .to_string(),
                 local: f[2].to_string(),
                 remote: f[3].to_string(),
                 state: state.to_string(),
             });
         } else {
             // netstat -tan: Proto Recv-Q Send-Q Local Foreign State
-            if f.len() < 6 { continue; }
-            if !f[0].starts_with("tcp") { continue; }
+            if f.len() < 6 {
+                continue;
+            }
+            if !f[0].starts_with("tcp") {
+                continue;
+            }
             connections.push(NetConnection {
                 proto: f[0].to_string(),
                 local: f[3].to_string(),
@@ -414,15 +471,33 @@ fn split_second_sample(raw: &str) -> (String, String, String) {
     let mut cur = "";
     for line in raw.lines() {
         match line.trim() {
-            "__STAT__" => { cur = "stat"; continue; }
-            "__NETDEV__" => { cur = "net"; continue; }
-            "__DISK__" => { cur = "disk"; continue; }
+            "__STAT__" => {
+                cur = "stat";
+                continue;
+            }
+            "__NETDEV__" => {
+                cur = "net";
+                continue;
+            }
+            "__DISK__" => {
+                cur = "disk";
+                continue;
+            }
             _ => {}
         }
         match cur {
-            "stat" => { stat.push_str(line); stat.push('\n'); }
-            "net" => { net.push_str(line); net.push('\n'); }
-            "disk" => { disk.push_str(line); disk.push('\n'); }
+            "stat" => {
+                stat.push_str(line);
+                stat.push('\n');
+            }
+            "net" => {
+                net.push_str(line);
+                net.push('\n');
+            }
+            "disk" => {
+                disk.push_str(line);
+                disk.push('\n');
+            }
             _ => {}
         }
     }
@@ -468,7 +543,11 @@ fn is_whole_disk(name: &str) -> bool {
         || name.starts_with("xvd")
         || name.starts_with("hd")
     {
-        return name.chars().last().map(|c| c.is_ascii_lowercase()).unwrap_or(false);
+        return name
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_lowercase())
+            .unwrap_or(false);
     }
 
     // dm-* / md* 等其他块设备：纳入（旧逻辑按数字结尾会误跳过 dm-0）
@@ -521,7 +600,9 @@ mod tests {
     #[test]
     fn parse_meminfo_gb() {
         let mut parts = std::collections::HashMap::new();
-        for line in "MemTotal:     8000000 kB\nMemAvailable: 2000000 kB\nCached:       1000000 kB\n".lines() {
+        for line in
+            "MemTotal:     8000000 kB\nMemAvailable: 2000000 kB\nCached:       1000000 kB\n".lines()
+        {
             parse_mem_line(line, &mut parts);
         }
         assert!((parts["MemTotal"] - 7.6294).abs() < 0.01);
@@ -573,17 +654,29 @@ mod tests {
 
     #[test]
     fn whole_disk_name_classification() {
-        for name in ["sda", "sdb", "vda", "xvda", "hda", "nvme0n1", "nvme1n2", "mmcblk0", "dm-0", "md0"] {
+        for name in [
+            "sda", "sdb", "vda", "xvda", "hda", "nvme0n1", "nvme1n2", "mmcblk0", "dm-0", "md0",
+        ] {
             assert!(is_whole_disk(name), "{} 应识别为整盘", name);
         }
-        for name in ["sda1", "vda1", "nvme0n1p1", "mmcblk0p1", "loop0", "ram0", "sr0", "fd0"] {
+        for name in [
+            "sda1",
+            "vda1",
+            "nvme0n1p1",
+            "mmcblk0p1",
+            "loop0",
+            "ram0",
+            "sr0",
+            "fd0",
+        ] {
             assert!(!is_whole_disk(name), "{} 应跳过", name);
         }
     }
 
     #[test]
     fn split_second_sample_sections() {
-        let raw = "__STAT__\ncpu 1 2 3 4\n__NETDEV__\neth0: 1 2 3\n__DISK__\n8 0 sda 1 2 3 4 5 6 7 8\n";
+        let raw =
+            "__STAT__\ncpu 1 2 3 4\n__NETDEV__\neth0: 1 2 3\n__DISK__\n8 0 sda 1 2 3 4 5 6 7 8\n";
         let (stat, net, disk) = split_second_sample(raw);
         assert!(stat.contains("cpu 1 2 3 4"));
         assert!(net.contains("eth0:"));
@@ -594,7 +687,8 @@ mod tests {
     #[test]
     fn parse_gpu_real_and_missing() {
         // 有 GPU：完整六个字段
-        let g = parse_gpu("NVIDIA GeForce RTX 3080, 36, 5734, 10240, 48, 74.21\n").expect("应解析出 GPU");
+        let g = parse_gpu("NVIDIA GeForce RTX 3080, 36, 5734, 10240, 48, 74.21\n")
+            .expect("应解析出 GPU");
         assert_eq!(g.name, "NVIDIA GeForce RTX 3080");
         assert_eq!(g.utilization, 36.0);
         assert_eq!(g.mem_used, 5734.0);

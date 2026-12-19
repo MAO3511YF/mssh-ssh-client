@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AppWindow, Check, Code2, LayoutGrid, MousePointer2, Palette, Plus, RotateCcw, Terminal, Trash2, X } from "lucide-react";
+import { AppWindow, Check, Code2, FolderOpen, LayoutGrid, MousePointer2, Palette, Plus, RotateCcw, Terminal, Trash2, X } from "lucide-react";
 import {
   allThemes, applyCustomVars, COLOR_GROUPS, COLOR_TOKENS, getEffectiveVars,
   removeSavedTheme, resetToPreset, saveTheme, themes, type ThemePreset,
@@ -9,6 +9,7 @@ import { BRAND_FONTS, TERMINAL_FONT_STACK } from "../constants";
 import { installedTerminalFonts, primaryFamily, resolveDefaultFamily } from "../fonts";
 import { DEFAULT_EDITOR_SHORTCUTS, DEFAULT_PREFERENCES, EDITOR_SHORTCUTS, type Preferences } from "../types";
 import { useModal } from "../useModal";
+import { driver } from "../drivers";
 
 interface Props {
   onClose: () => void;
@@ -18,7 +19,7 @@ interface Props {
 
 type Tab = "theme" | "workspace" | "input" | "terminal" | "editor" | "window";
 
-function KeyCap({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+function KeyCap({ value, onChange, requireModifier = false }: { value: string; onChange: (v: string) => void; requireModifier?: boolean }) {
   const [listening, setListening] = useState(false);
   useEffect(() => {
     if (!listening) return;
@@ -32,6 +33,7 @@ function KeyCap({ value, onChange }: { value: string; onChange: (v: string) => v
       if (e.ctrlKey || e.metaKey) mods.push("Ctrl");
       if (e.altKey) mods.push("Alt");
       if (e.shiftKey) mods.push("Shift");
+      if (requireModifier && !e.ctrlKey && !e.metaKey && !e.altKey) return;
       const key = e.key.length === 1 ? e.key.toUpperCase() : e.key;
       onChange([...mods, key].join("+"));
       setListening(false);
@@ -100,7 +102,9 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
   const [vars, setVars] = useState<Record<string, string>>(() => getEffectiveVars());
   const [savingTheme, setSavingTheme] = useState(false);
   const [themeName, setThemeName] = useState("");
+  const [pickingDraftDir, setPickingDraftDir] = useState(false);
   const preferences = useAppStore((s) => s.preferences);
+  const draftDirResolved = useAppStore((s) => s.draftDirResolved);
   const setPreference = useAppStore((s) => s.setPreference);
   const clearHistory = useAppStore((s) => s.clearHistory);
   const clearEditorCache = useAppStore((s) => s.clearEditorCache);
@@ -153,6 +157,21 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
     setThemeList(allThemes());
   };
   const setPref = <K extends keyof Preferences>(key: K, value: Preferences[K]) => setPreference(key, value);
+  const pickDraftDir = async () => {
+    if (pickingDraftDir) return;
+    setPickingDraftDir(true);
+    try {
+      const picked = await driver.draftPickDir(preferences.draftDir || draftDirResolved);
+      if (picked && picked !== preferences.draftDir) {
+        setPref("draftDir", picked);
+        showToast("已更新本地草稿保存目录", "success");
+      }
+    } catch (e) {
+      showToast(`选择文件夹失败：${String(e)}`, "error");
+    } finally {
+      setPickingDraftDir(false);
+    }
+  };
 
   // 现场探测本机真实可用的等宽字体：没装的字体不进下拉，避免「选了没反应」的假选项
   const fontOptions = useMemo(() => installedTerminalFonts(), []);
@@ -434,6 +453,15 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                   </div>
                   <button className="btn tiny pref-reset" onClick={() => setPref("maxPanes", DEFAULT_PREFERENCES.maxPanes)}><RotateCcw size={13} /> 恢复默认</button>
                 </section>
+                <section className="pref-section">
+                  <h3 className="theme-section-title">文件面板</h3>
+                  <ToggleRow
+                    label="显示隐藏文件"
+                    desc="显示以点开头的文件和文件夹；关闭时本地与远端列表都会过滤"
+                    value={preferences.showHiddenFiles}
+                    onChange={(v) => setPref("showHiddenFiles", v)}
+                  />
+                </section>
               </div>
             )}
 
@@ -459,8 +487,8 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
 
                 <section className="pref-section">
                   <h3 className="theme-section-title">快捷键</h3>
-                  <div className="pref-row"><div className="pref-info"><b>搜索命令</b><span>打开工作台的命令仓库并聚焦搜索框</span></div><KeyCap value={preferences.search} onChange={(v) => setPref("search", v)} /></div>
-                  <div className="pref-row"><div className="pref-info"><b>新建连接</b><span>任何界面下都生效</span></div><KeyCap value={preferences.newConnection} onChange={(v) => setPref("newConnection", v)} /></div>
+                  <div className="pref-row"><div className="pref-info"><b>搜索命令</b><span>打开工作台的命令仓库并聚焦搜索框</span></div><KeyCap value={preferences.search} onChange={(v) => setPref("search", v)} requireModifier /></div>
+                  <div className="pref-row"><div className="pref-info"><b>新建连接</b><span>任何界面下都生效</span></div><KeyCap value={preferences.newConnection} onChange={(v) => setPref("newConnection", v)} requireModifier /></div>
                   <div className="pref-row"><div className="pref-info"><b>关闭标签</b><span>焦点在终端内时不拦截，避免占用 shell 的按键</span></div><KeyCap value={preferences.closeTab} onChange={(v) => setPref("closeTab", v)} /></div>
                   <button className="btn tiny pref-reset" onClick={() => { for (const k of Object.keys(DEFAULT_PREFERENCES) as (keyof Preferences)[]) setPref(k, DEFAULT_PREFERENCES[k] as never); }}><RotateCcw size={13} /> 恢复默认</button>
                 </section>
@@ -474,13 +502,17 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                   <div className="settings-grid">
                     <ToggleRow label="连接断开自动重连" value={preferences.terminalAutoReconnect} onChange={(v) => setPref("terminalAutoReconnect", v)} />
                     <ToggleRow label="鼠标选中自动复制" value={preferences.terminalCopyOnSelect} onChange={(v) => setPref("terminalCopyOnSelect", v)} />
-                    <ToggleRow label="终端声音" value={preferences.terminalBell} onChange={(v) => setPref("terminalBell", v)} />
                     <div className="pref-row">
                       <div className="pref-info"><b>鼠标中键执行</b></div>
                       <Choice value={preferences.terminalMiddleClick} options={[{ v: "none", label: "不执行" }, { v: "paste", label: "粘贴" }]} onChange={(v) => setPref("terminalMiddleClick", v)} />
                     </div>
                     <ToggleRow label="鼠标右键粘贴" value={preferences.terminalRightPaste} onChange={(v) => setPref("terminalRightPaste", v)} />
-                    <ToggleRow label="Ctrl+V 粘贴拦截" value={preferences.terminalCtrlVPaste} onChange={(v) => setPref("terminalCtrlVPaste", v)} />
+                    <ToggleRow
+                      label="系统剪贴板粘贴"
+                      desc="关闭后禁止所有剪贴板读取；开启时每次粘贴均需原生确认"
+                      value={preferences.terminalCtrlVPaste}
+                      onChange={(v) => setPref("terminalCtrlVPaste", v)}
+                    />
                     <ToggleRow
                       label="cd 跟随跳转"
                       desc="在终端 cd 到某目录时，文件面板的远程目录同步跳转过去"
@@ -517,10 +549,31 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                   </div>
                   <div className="pref-row">
                     <div className="pref-info">
-                      <b>本地缓存</b>
-                      <span>草稿与远程文件内容以明文保存在本机，可随时清空</span>
+                      <b>本地草稿保存路径</b>
+                      <span>草稿以 drafts.json 落盘。未选择时使用应用默认私有目录；更换目录时现有草稿会一起迁移过去。</span>
+                      <span className="pref-path-current" title="当前生效的草稿保存目录">
+                        当前：{draftDirResolved || "读取中…"}
+                      </span>
                     </div>
-                    <button className="btn tiny" onClick={() => { clearEditorCache(); showToast("编辑器缓存已清空", "success"); }}>
+                    <div className="pref-path-pick">
+                      <button className="btn tiny" disabled={pickingDraftDir} onClick={() => void pickDraftDir()}>
+                        <FolderOpen size={13} /> {pickingDraftDir ? "选择中…" : "选择文件夹"}
+                      </button>
+                      {preferences.draftDir && (
+                        <button
+                          className="btn ghost tiny"
+                          title="恢复为应用默认目录（现有草稿会迁回默认目录）"
+                          onClick={() => { setPref("draftDir", ""); showToast("已恢复默认草稿目录", "success"); }}
+                        >默认</button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="pref-row">
+                    <div className="pref-info">
+                      <b>本地缓存</b>
+                      <span>远程文件元数据缓存以明文保存在本机，可随时清空；草稿请用上方路径管理</span>
+                    </div>
+                    <button className="btn tiny" onClick={() => { clearEditorCache(); showToast("远程文件缓存已清空", "success"); }}>
                       <Trash2 size={13} /> 清空缓存
                     </button>
                   </div>

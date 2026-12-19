@@ -1,6 +1,6 @@
 [package]
 name = "mssh"
-version = "1.0.11"
+version = "1.0.0"
 description = "MSSH - 现代化 SSH 客户端"
 authors = ["MSSH"]
 license = "MIT"
@@ -22,6 +22,8 @@ tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
 tauri-plugin-single-instance = "2"
 # 剪贴板：走 Rust 层读写系统剪贴板，避免 WebView2 的 navigator.clipboard 权限弹窗
 tauri-plugin-clipboard-manager = "2"
+# 原生文件夹选择器：设置里选择本地草稿保存目录
+tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # SSH 客户端协议栈（纯 Rust，无需系统 openssh）
@@ -41,10 +43,12 @@ anyhow = "1"
 zeroize = { version = "1", features = ["serde"] }
 # 时间格式化（监控快照的文件修改时间）
 chrono = "0.4"
+hmac = "0.12"
+sha1 = "0.10"
 
 # Windows DPAPI：连接密码加密存储（CryptProtectData / CryptUnprotectData）
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # 集成测试里生成临时 SSH 服务端主机密钥

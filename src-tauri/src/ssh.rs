@@ -11,27 +11,47 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
+use hmac::{Hmac, Mac};
 use russh::client::{self, Config, Handler, Msg, Session as ClientSession};
-use russh::keys::agent::client::AgentClient;
 use russh::keys::agent::AgentIdentity;
-use russh::keys::known_hosts::{check_known_hosts, known_host_keys_path, learn_known_hosts};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, load_secret_key};
-use russh::{Channel, ChannelId, Disconnect};
-use tokio::sync::Mutex as AsyncMutex;
+use russh::keys::agent::client::AgentClient;
+use russh::keys::known_hosts::known_host_keys_path;
+use russh::keys::{
+    HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, load_secret_key,
+};
+use russh::{Channel, ChannelId, ChannelWriteHalf, Disconnect};
+use sha1::Sha1;
+use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::time::{Duration as TokioDuration, timeout};
 
 use crate::model::SessionConfig;
 
 /// 前端三个事件的发送口。Tauri 侧由 commands.rs 的 TauriSink 实现。
 pub trait EventSink: Send + Sync {
-    fn status(&self, session_id: &str, status: &str, message: Option<String>);
-    fn data(&self, session_id: &str, data: &str);
-    fn closed(&self, session_id: &str);
+    fn status(&self, session_id: &str, generation: u64, status: &str, message: Option<String>);
+    fn data(&self, session_id: &str, generation: u64, data: &str);
+    fn closed(&self, session_id: &str, generation: u64);
+    fn confirm_host_key(
+        &self,
+        _host: &str,
+        _port: u16,
+        _fingerprint: &str,
+        _changed: bool,
+    ) -> bool {
+        false
+    }
+
+    fn host_key_prompt_available(&self) -> bool {
+        false
+    }
 }
 
 type Sink = Arc<dyn EventSink>;
@@ -40,6 +60,44 @@ pub type SessionHandle = client::Handle<ClientHandler>;
 /// SSH 握手（含密钥交换与认证前的协议协商）最长等待时间。
 /// 没有这个上限时，对端接受 TCP 却不响应 SSH 协议会让连永远挂着。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const CHANNEL_OP_TIMEOUT: TokioDuration = TokioDuration::from_secs(10);
+const DISCONNECT_TIMEOUT: TokioDuration = TokioDuration::from_secs(2);
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct Utf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8Decoder {
+    fn decode(&mut self, data: &[u8]) -> String {
+        self.pending.extend_from_slice(data);
+        let bytes = std::mem::take(&mut self.pending);
+        let mut out = String::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            match std::str::from_utf8(&bytes[offset..]) {
+                Ok(text) => {
+                    out.push_str(text);
+                    offset = bytes.len();
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    out.push_str(&String::from_utf8_lossy(&bytes[offset..offset + valid]));
+                    offset += valid;
+                    if let Some(invalid) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        offset += invalid;
+                    } else {
+                        self.pending = bytes[offset..].to_vec();
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
 
 /// 通道路由：只有一个 shell 通道的数据该推给终端；SFTP/exec 子通道的数据
 /// 由各自的读取方消费。russh 会把数据同时投递到通道内部 receiver 和 Handler
@@ -78,86 +136,226 @@ impl RoutingState {
         }
     }
     fn is_terminal_only_channel(&self, id: ChannelId) -> bool {
-        self.0.lock().map(|r| r.terminal == Some(id)).unwrap_or(false)
+        self.0
+            .lock()
+            .map(|r| r.terminal == Some(id))
+            .unwrap_or(false)
     }
 }
 
 struct SshSession {
     handle: Arc<SessionHandle>,
-    channel: Arc<AsyncMutex<Channel<Msg>>>,
+    channel: Arc<AsyncMutex<ChannelWriteHalf<Msg>>>,
     /// 与 Handler 共享，主动断开时先置位，避免回调里重复发 closed
     closed: Arc<AtomicBool>,
     routing: RoutingState,
+    generation: u64,
+    sink: Sink,
+    lock_scope: String,
 }
 
 /// sessionId -> 活动会话。std Mutex 只做极短的插入/取出，绝不跨 await 持有。
 static SESSIONS: LazyLock<Mutex<HashMap<String, SshSession>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 把 "~/.ssh/id_ed25519" 展开成本机用户目录（前端不会展开 ~）
-fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
+/// 正在建立的连接也可被关闭/替换；sender 用来取消握手、认证和 shell 启动。
+type PendingConnections = HashMap<String, (u64, watch::Sender<bool>)>;
+static PENDING_CONNECTIONS: LazyLock<Mutex<PendingConnections>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static KNOWN_HOSTS_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+static KNOWN_HOSTS_IO_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
+static LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+static LATEST_GENERATIONS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static DISCONNECTED_GENERATIONS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn record_disconnect_generation(session_id: &str, generation: u64) -> Result<()> {
+    let mut disconnected = DISCONNECTED_GENERATIONS
+        .lock()
+        .map_err(|_| anyhow!("取消代次表已损坏"))?;
+    let entry = disconnected.entry(session_id.to_string()).or_insert(0);
+    *entry = (*entry).max(generation);
+    if disconnected.len() > 4096 {
+        let stale = disconnected.keys().next().cloned();
+        if let Some(stale) = stale {
+            disconnected.remove(&stale);
         }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+pub fn set_known_hosts_path_for_tests(path: PathBuf) {
+    let _ = KNOWN_HOSTS_OVERRIDE.set(path);
+}
+
+/// 把 "~/.ssh/id_ed25519" 展开成本机用户目录（前端不会展开 ~）
+pub(crate) fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"))
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
     }
     PathBuf::from(path)
 }
 
-/// 远端断开 / 主动关闭都走这里，AtomicBool 保证只发一次 closed
-fn mark_closed(sink: &Sink, session_id: &str, closed: &AtomicBool) {
+/// 远端断开 / 主动关闭都走这里。generation 防止旧连接的回调误删新会话。
+fn mark_closed(sink: &Sink, session_id: &str, generation: u64, closed: &AtomicBool) {
+    let _lifecycle = match LIFECYCLE_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
     if closed.swap(true, Ordering::SeqCst) {
         return;
     }
-    if let Ok(mut sessions) = SESSIONS.lock() {
-        sessions.remove(session_id);
+    if LATEST_GENERATIONS
+        .lock()
+        .ok()
+        .and_then(|latest| latest.get(session_id).copied())
+        != Some(generation)
+    {
+        return;
     }
+    let retired = {
+        let mut sessions = match SESSIONS.lock() {
+            Ok(sessions) => sessions,
+            Err(_) => return,
+        };
+        match sessions.get(session_id) {
+            Some(session) if session.generation == generation => {
+                let session = sessions.remove(session_id).unwrap();
+                Some(session.handle)
+            }
+            _ => None,
+        }
+    };
+    let Some(handle) = retired else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _ = timeout(
+            DISCONNECT_TIMEOUT,
+            handle.disconnect(Disconnect::ByApplication, "", "English"),
+        )
+        .await;
+    });
     // 会话结束就丢掉它的监控历史，否则每次重连都会留一条永不释放的记录
     crate::monitor::forget(session_id);
-    sink.closed(session_id);
-    sink.status(session_id, "closed", None);
+    sink.closed(session_id, generation);
+    sink.status(session_id, generation, "closed", None);
 }
 
-/// russh 客户端事件处理器。connect() 内部 spawn 了事件循环，
-/// 这里把服务器推过来的数据直接转成前端事件，不再另开读取任务。
+/// russh 客户端事件处理器。终端 channel 的读半部由独立任务持续排空，
+/// 避免 russh 的有界接收队列塞满后堵住整个会话事件循环。
 pub struct ClientHandler {
     sink: Sink,
     session_id: String,
     closed: Arc<AtomicBool>,
     routing: RoutingState,
+    generation: u64,
+    decoder: Arc<Mutex<Utf8Decoder>>,
+    connect_cancelled: watch::Receiver<bool>,
     /// 校验 known_hosts 需要知道连的是哪台机器
     host: String,
     port: u16,
     /// 主机密钥校验不通过时的具体原因，connect() 失败后取出来给用户看
     reject: Arc<Mutex<Option<String>>>,
-    /// 用户是否已确认信任这台新主机（首次连接才需要）
-    trust_new_host: bool,
-    /// 用户是否已确认「主机指纹变了但我认这个新指纹」（服务器重装系统等场景）
-    trust_changed_host: bool,
 }
 
-/// 未知主机密钥时回传给前端的标记：前端据此弹「确认指纹」对话框。
-/// 格式固定为 `HOSTKEY_UNKNOWN|<sha256 指纹>`，主机与端口前端本来就知道。
-pub const HOSTKEY_UNKNOWN_PREFIX: &str = "HOSTKEY_UNKNOWN|";
-/// 主机指纹变化时的标记：前端据此弹「指纹已变化」高危确认框。
-/// 与未知主机分开，是因为这一种更可能是中间人攻击，必须用不同的文案警示。
-pub const HOSTKEY_CHANGED_PREFIX: &str = "HOSTKEY_CHANGED|";
+fn wildcard_host_matches(pattern: &str, host: &str) -> bool {
+    let pattern = pattern.to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    let pattern = pattern.as_bytes();
+    let host = host.as_bytes();
+    let (mut p, mut h, mut star, mut mark) = (0, 0, None, 0);
+    while h < host.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == host[h]) {
+            p += 1;
+            h += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            p += 1;
+            mark = h;
+        } else if let Some(star) = star {
+            p = star + 1;
+            mark += 1;
+            h = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+fn hashed_host_matches(value: &str, host: &str) -> bool {
+    let parts: Vec<&str> = value.split('|').collect();
+    if parts.len() != 4 || !parts[0].is_empty() || parts[1] != "1" {
+        return false;
+    }
+    let (Ok(salt), Ok(expected)) = (B64.decode(parts[2]), B64.decode(parts[3])) else {
+        return false;
+    };
+    let mut mac = Hmac::<Sha1>::new_from_slice(&salt).expect("HMAC accepts any salt length");
+    mac.update(host.to_ascii_lowercase().as_bytes());
+    mac.finalize().into_bytes().as_slice() == expected
+}
+
+fn host_field_matches(field: &str, host: &str) -> bool {
+    let mut positive = false;
+    let mut negated = false;
+    for alias in field.split(',') {
+        if let Some(pattern) = alias.strip_prefix('!') {
+            if wildcard_host_matches(pattern, host) {
+                negated = true;
+            }
+        } else if hashed_host_matches(alias, host) || wildcard_host_matches(alias, host) {
+            positive = true;
+        }
+    }
+    !negated && positive
+}
+
+fn revoked_key_matches(host: &str, port: u16, pk: &PublicKey, path: &std::path::Path) -> bool {
+    let content = std::fs::read_to_string(path).unwrap_or_default();
+    let target = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    for line in content.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.first() != Some(&"@revoked") || fields.len() < 4 {
+            continue;
+        }
+        if !host_field_matches(fields[1], &target) {
+            continue;
+        }
+        if let Ok(revoked) = russh::keys::parse_public_key_base64(fields[3])
+            && revoked == *pk
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// 定位用户自己的 known_hosts（与系统 OpenSSH 共用同一份文件）
 fn known_hosts_file() -> Result<PathBuf> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("找不到用户目录，无法定位 ~/.ssh/known_hosts"))?;
+    if let Some(path) = KNOWN_HOSTS_OVERRIDE.get() {
+        return Ok(path.clone());
+    }
+    let home =
+        dirs::home_dir().ok_or_else(|| anyhow!("找不到用户目录，无法定位 ~/.ssh/known_hosts"))?;
     Ok(home.join(".ssh").join("known_hosts"))
 }
 
-/// 从 known_hosts 删除某台主机**同算法**的旧记录，供"用户确认指纹已变化、替换旧记录"时使用。
-///
-/// russh 只提供 check / learn，没有删除接口，所以这里自己做：先用
-/// `known_host_keys_path` 取到命中的行号（它同时支持明文 host 与 `|1|...` hash 条目），
-/// 再按同样的计数规则（注释行不计入行号）把这些行剔除。
-///
-/// 只删与本次收到的新密钥同算法的行：同一台服务器在 known_hosts 里可能还存着
-/// ecdsa / rsa / ed25519 好几条记录，把别的算法一起删掉的话，下次协商落到那个算法
-/// 就会被当成"首次连接"，用户又得核对一遍。返回删除的行数。
+/// 删除目标主机**当前算法**的旧记录；明文逗号别名行只移除目标别名，避免误删同机其它名字。
+/// hashed 行无法安全拆分别名，只能整行移除。返回移除的别名/记录数。
 fn forget_known_hosts(host: &str, port: u16, pk: &PublicKey) -> Result<usize> {
     forget_known_hosts_path(host, port, pk, &known_hosts_file()?)
 }
@@ -172,49 +370,94 @@ fn forget_known_hosts_path(
         return Ok(0);
     }
     let recorded = known_host_keys_path(host, port, path)?;
-    let mut targets: std::collections::HashSet<usize> = recorded
+    let targets: std::collections::HashSet<usize> = recorded
         .iter()
         .filter(|(_, old)| old.algorithm() == pk.algorithm())
         .map(|(line, _)| *line)
         .collect();
-    if targets.is_empty() && !recorded.is_empty() {
-        // KeyChanged 只会在"同算法、不同公钥"时出现，走到这里说明算法名对不上
-        // （例如新旧 rust 的算法字符串不同）。兜底全删，保证"先删后写"不留旧行。
-        targets = recorded.iter().map(|(line, _)| *line).collect();
-    }
     if targets.is_empty() {
         return Ok(0);
     }
 
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("读取 {} 失败", path.display()))?;
+    let content =
+        std::fs::read_to_string(path).with_context(|| format!("读取 {} 失败", path.display()))?;
     let mut kept = String::with_capacity(content.len());
     let mut no = 0usize;
-    // 按原始行尾切分（保留 \n / \r\n），未删除的行逐字节写回：
-    // known_hosts 是系统 ssh 也在用的文件，不该因为一次信任就把 CRLF 悄悄改成 LF
+    let mut removed = 0usize;
+    let target = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
     for line in content.split_inclusive('\n') {
-        // 与 russh 的行号语义保持一致：注释行不参与计数
         if !line.starts_with('#') {
             no += 1;
             if targets.contains(&no) {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                let ending = &line[trimmed.len()..];
+                if trimmed.starts_with('|') {
+                    removed += 1;
+                    continue;
+                }
+                let mut fields = trimmed.split_whitespace();
+                let first = fields.next().unwrap_or("");
+                let (marker, host_field) = if first.starts_with('@') {
+                    (format!("{first} "), fields.next().unwrap_or(""))
+                } else {
+                    (String::new(), first)
+                };
+                let rest: Vec<&str> = fields.collect();
+                let aliases: Vec<&str> = host_field
+                    .split(',')
+                    .filter(|alias| !alias.eq_ignore_ascii_case(&target))
+                    .collect();
+                removed += host_field.split(',').count().saturating_sub(aliases.len());
+                if aliases.is_empty() {
+                    continue;
+                }
+                kept.push_str(&marker);
+                kept.push_str(&aliases.join(","));
+                if !rest.is_empty() {
+                    kept.push(' ');
+                    kept.push_str(&rest.join(" "));
+                }
+                kept.push_str(ending);
                 continue;
             }
         }
         kept.push_str(line);
     }
 
-    // 先写临时文件再 rename：中途失败也不会把 known_hosts 写坏——系统 ssh 也在用它
     let tmp = path.with_extension("mssh-tmp");
     std::fs::write(&tmp, kept).with_context(|| format!("写入 {} 失败", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("替换 {} 失败", path.display()))?;
-    Ok(targets.len())
+    Ok(removed)
 }
 
 impl ClientHandler {
+    fn is_active(&self) -> bool {
+        if self.closed.load(Ordering::SeqCst) || *self.connect_cancelled.borrow() {
+            return false;
+        }
+        SESSIONS
+            .lock()
+            .map(|sessions| match sessions.get(&self.session_id) {
+                Some(session) => session.generation == self.generation,
+                None => true,
+            })
+            .unwrap_or(false)
+    }
+
     fn push(&self, data: &[u8]) {
-        // SSH 数据流是 UTF-8/ANSI 控制序列，lossy 转换不会丢失可打印内容
-        let text = String::from_utf8_lossy(data).into_owned();
-        self.sink.data(&self.session_id, &text);
+        if !self.is_active() {
+            return;
+        }
+        let text = self
+            .decoder
+            .lock()
+            .map(|mut decoder| decoder.decode(data))
+            .unwrap_or_default();
+        self.sink.data(&self.session_id, self.generation, &text);
     }
 }
 
@@ -236,31 +479,75 @@ impl Handler for ClientHandler {
         let pk = server_public_key.public_key();
         let fingerprint = pk.fingerprint(HashAlg::Sha256).to_string();
         let target = format!("{}:{}", self.host, self.port);
+        let _known_hosts_guard = KNOWN_HOSTS_IO_LOCK.lock().await;
+        let known_hosts = known_hosts_file().map_err(|_| russh::keys::Error::NoHomeDir)?;
+        if revoked_key_matches(&self.host, self.port, &pk, &known_hosts) {
+            if let Ok(mut slot) = self.reject.lock() {
+                *slot = Some(format!("主机密钥已被撤销: {target}（{fingerprint}）"));
+            }
+            self.closed.store(true, Ordering::SeqCst);
+            return Ok(false);
+        }
 
-        match check_known_hosts(&self.host, self.port, &pk) {
+        let host_has_entries = known_host_keys_path(&self.host, self.port, &known_hosts)
+            .map(|entries| !entries.is_empty())
+            .unwrap_or(false);
+        match russh::keys::known_hosts::check_known_hosts_path(
+            &self.host,
+            self.port,
+            &pk,
+            &known_hosts,
+        ) {
             Ok(true) => Ok(true),
             Ok(false) => {
-                if !self.trust_new_host {
+                if !self.sink.confirm_host_key(
+                    &self.host,
+                    self.port,
+                    &fingerprint,
+                    host_has_entries,
+                ) {
                     // 静默信任等于把首连交给中间人：中止握手，等用户核对指纹后再连
                     if let Ok(mut slot) = self.reject.lock() {
-                        *slot = Some(format!("{HOSTKEY_UNKNOWN_PREFIX}{fingerprint}"));
+                        *slot = Some(if !self.sink.host_key_prompt_available() {
+                            "主机指纹未确认；当前流程不显示确认对话框，未建立连接".to_string()
+                        } else if host_has_entries {
+                            "用户取消主机指纹变化确认；未建立连接".to_string()
+                        } else {
+                            "用户取消首次连接主机指纹确认；未建立连接".to_string()
+                        });
                     }
                     // 先置位再返回 false：russh 随后触发的 disconnected 回调就不会再发
                     // 一次 closed，避免前端把它当成掉线并自动重连进死循环
                     self.closed.store(true, Ordering::SeqCst);
                     return Ok(false);
                 }
-                match learn_known_hosts(&self.host, self.port, &pk) {
+                match russh::keys::known_hosts::learn_known_hosts_path(
+                    &self.host,
+                    self.port,
+                    &pk,
+                    &known_hosts,
+                ) {
                     Ok(()) => self.sink.status(
                         &self.session_id,
+                        self.generation,
                         "connecting",
-                        Some(format!("首次连接 {target}，已记录主机指纹 {fingerprint}")),
+                        Some(if host_has_entries {
+                            format!("已按用户确认添加 {target} 的新算法主机指纹 {fingerprint}")
+                        } else {
+                            format!("首次连接 {target}，已记录主机指纹 {fingerprint}")
+                        }),
                     ),
                     Err(err) => self.sink.status(
                         &self.session_id,
+                        self.generation,
                         "connecting",
                         Some(format!(
-                            "首次连接 {target}，主机指纹 {fingerprint}（写入 known_hosts 失败: {err}）"
+                            "{} {target}，主机指纹 {fingerprint}（写入 known_hosts 失败: {err}）",
+                            if host_has_entries {
+                                "已确认新算法"
+                            } else {
+                                "首次连接"
+                            }
                         )),
                     ),
                 }
@@ -277,18 +564,30 @@ impl Handler for ClientHandler {
                     return Ok(false);
                 }
 
-                if self.trust_changed_host {
+                if self
+                    .sink
+                    .confirm_host_key(&self.host, self.port, &fingerprint, true)
+                {
                     // 用户在看到新旧指纹、读完警告后明确确认过：替换旧记录再放行。
                     // 注意顺序是先删后写，否则 learn 会把新指纹追加成第二行，
                     // 下次连接时旧行仍会命中并再次报 KeyChanged。
-                    match forget_known_hosts(&self.host, self.port, &pk)
-                        .and_then(|_| learn_known_hosts(&self.host, self.port, &pk).map_err(Into::into))
-                    {
+                    match forget_known_hosts(&self.host, self.port, &pk).and_then(|_| {
+                        russh::keys::known_hosts::learn_known_hosts_path(
+                            &self.host,
+                            self.port,
+                            &pk,
+                            &known_hosts,
+                        )
+                        .map_err(Into::into)
+                    }) {
                         Ok(()) => {
                             self.sink.status(
                                 &self.session_id,
+                                self.generation,
                                 "connecting",
-                                Some(format!("已按用户确认替换 {target} 的主机指纹为 {fingerprint}")),
+                                Some(format!(
+                                    "已按用户确认替换 {target} 的主机指纹为 {fingerprint}"
+                                )),
                             );
                             return Ok(true);
                         }
@@ -308,7 +607,7 @@ impl Handler for ClientHandler {
                 // 未确认：中止握手，把新指纹交给前端弹高危确认框。
                 // 这里不放行也不自动改写 known_hosts——那正是中间人最想要的结果。
                 if let Ok(mut slot) = self.reject.lock() {
-                    *slot = Some(format!("{HOSTKEY_CHANGED_PREFIX}{fingerprint}"));
+                    *slot = Some("用户取消主机指纹变化确认；未建立连接".to_string());
                 }
                 self.closed.store(true, Ordering::SeqCst);
                 Ok(false)
@@ -343,6 +642,17 @@ impl Handler for ClientHandler {
         Ok(())
     }
 
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut ClientSession,
+    ) -> std::result::Result<(), Self::Error> {
+        if self.routing.is_terminal_only_channel(channel) {
+            mark_closed(&self.sink, &self.session_id, self.generation, &self.closed);
+        }
+        Ok(())
+    }
+
     async fn channel_close(
         &mut self,
         channel: ChannelId,
@@ -350,7 +660,7 @@ impl Handler for ClientHandler {
     ) -> std::result::Result<(), Self::Error> {
         // SFTP/exec 子通道关闭是正常现象，不能当成整个 SSH 会话断开
         if self.routing.is_terminal_only_channel(channel) {
-            mark_closed(&self.sink, &self.session_id, &self.closed);
+            mark_closed(&self.sink, &self.session_id, self.generation, &self.closed);
         }
         Ok(())
     }
@@ -359,14 +669,18 @@ impl Handler for ClientHandler {
         &mut self,
         _reason: russh::client::DisconnectReason<Self::Error>,
     ) -> std::result::Result<(), Self::Error> {
-        mark_closed(&self.sink, &self.session_id, &self.closed);
+        mark_closed(&self.sink, &self.session_id, self.generation, &self.closed);
         Ok(())
     }
 }
 
 /// 逐个尝试 agent 里的公钥。AgentClient 实现了 russh::Signer，
 /// 签名请求会转给 agent，私钥永远不会进入本进程。
-async fn try_agent<S>(handle: &mut SessionHandle, user: &str, agent: &mut AgentClient<S>) -> Result<bool>
+async fn try_agent<S>(
+    handle: &mut SessionHandle,
+    user: &str,
+    agent: &mut AgentClient<S>,
+) -> Result<bool>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     AgentClient<S>: russh::Signer,
@@ -380,10 +694,12 @@ where
             AgentIdentity::PublicKey { key, .. } => key,
             AgentIdentity::Certificate { .. } => continue,
         };
-        if let Ok(result) = handle.authenticate_publickey_with(user, key, None, agent).await {
-            if result.success() {
-                return Ok(true);
-            }
+        if let Ok(result) = handle
+            .authenticate_publickey_with(user, key, None, agent)
+            .await
+            && result.success()
+        {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -402,7 +718,9 @@ async fn authenticate(handle: &mut SessionHandle, config: &SessionConfig) -> Res
             if password.is_empty() {
                 bail!("该连接没有可用密码：请编辑这个连接重新输入密码");
             }
-            handle.authenticate_password(&user, password.as_str()).await?
+            handle
+                .authenticate_password(&user, password.as_str())
+                .await?
         }
         "privateKey" => {
             let raw = config.private_key_path.as_deref().unwrap_or("");
@@ -432,21 +750,20 @@ async fn authenticate(handle: &mut SessionHandle, config: &SessionConfig) -> Res
                 // Windows OpenSSH Agent 的命名管道
                 if let Ok(mut agent) =
                     AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await
+                    && try_agent(handle, &user, &mut agent).await?
                 {
-                    if try_agent(handle, &user, &mut agent).await? {
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
                 // PuTTY Pageant 兜底
-                if let Ok(mut agent) = AgentClient::connect_pageant().await {
-                    if try_agent(handle, &user, &mut agent).await? {
-                        return Ok(());
-                    }
+                if let Ok(mut agent) = AgentClient::connect_pageant().await
+                    && try_agent(handle, &user, &mut agent).await?
+                {
+                    return Ok(());
                 }
             }
             bail!("未找到可用的 SSH agent，或 agent 中没有匹配的密钥");
         }
-        "none" | _ => handle.authenticate_none(&user).await?,
+        _ => handle.authenticate_none(&user).await?,
     };
     if !success.success() {
         bail!("认证失败（用户 {}），请检查密码或密钥", user);
@@ -458,13 +775,86 @@ async fn authenticate(handle: &mut SessionHandle, config: &SessionConfig) -> Res
 /// 避免前端 `void driver.connect()` 产生未处理的 Promise rejection。
 pub async fn connect(sink: Sink, mut config: SessionConfig) -> Result<()> {
     let session_id = config.id.clone();
-    sink.status(&session_id, "connecting", None);
-
-    // 同 id 重连（自动重连场景）时先清掉旧会话
-    if let Ok(mut sessions) = SESSIONS.lock() {
-        if let Some(old) = sessions.remove(&session_id) {
-            old.closed.store(true, Ordering::SeqCst);
+    if session_id.len() > 256 {
+        bail!("会话 id 过长");
+    }
+    let host = config.host.clone();
+    let port = config.port;
+    let generation = if config.client_generation == 0 {
+        NEXT_GENERATION.fetch_add(1, Ordering::SeqCst)
+    } else {
+        config.client_generation
+    };
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let old_handle = {
+        let _lifecycle = LIFECYCLE_LOCK
+            .lock()
+            .map_err(|_| anyhow!("会话生命周期锁已损坏"))?;
+        let mut latest = LATEST_GENERATIONS
+            .lock()
+            .map_err(|_| anyhow!("代次表已损坏"))?;
+        if generation < *latest.get(&session_id).unwrap_or(&0) {
+            return Ok(());
         }
+        let cancelled_generation = DISCONNECTED_GENERATIONS
+            .lock()
+            .map_err(|_| anyhow!("取消代次表已损坏"))?
+            .get(&session_id)
+            .copied()
+            .unwrap_or(0);
+        if generation <= cancelled_generation {
+            return Ok(());
+        }
+        if let Ok(mut disconnected) = DISCONNECTED_GENERATIONS.lock()
+            && generation > cancelled_generation
+        {
+            disconnected.remove(&session_id);
+        }
+        if latest.len() >= 4096 {
+            let stale = {
+                let sessions = SESSIONS.lock().map_err(|_| anyhow!("会话表已损坏"))?;
+                latest
+                    .keys()
+                    .find(|id| !sessions.contains_key(*id))
+                    .cloned()
+            };
+            let Some(stale) = stale else {
+                bail!("会话数量已达上限")
+            };
+            latest.remove(&stale);
+        }
+        latest.insert(session_id.clone(), generation);
+        if let Some((_, old_cancel)) = PENDING_CONNECTIONS
+            .lock()
+            .map_err(|_| anyhow!("连接表已损坏"))?
+            .remove(&session_id)
+        {
+            let _ = old_cancel.send(true);
+        }
+
+        {
+            let mut sessions = SESSIONS.lock().map_err(|_| anyhow!("会话表已损坏"))?;
+            let old = sessions.remove(&session_id).map(|old| {
+                old.closed.store(true, Ordering::SeqCst);
+                old.handle
+            });
+            drop(sessions);
+            PENDING_CONNECTIONS
+                .lock()
+                .map_err(|_| anyhow!("连接表已损坏"))?
+                .insert(session_id.clone(), (generation, cancel_tx.clone()));
+            old
+        }
+    };
+    sink.status(&session_id, generation, "connecting", None);
+    if let Some(handle) = old_handle {
+        tokio::spawn(async move {
+            let _ = timeout(
+                DISCONNECT_TIMEOUT,
+                handle.disconnect(Disconnect::ByApplication, "", "English"),
+            )
+            .await;
+        });
     }
 
     let closed = Arc::new(AtomicBool::new(false));
@@ -475,76 +865,140 @@ pub async fn connect(sink: Sink, mut config: SessionConfig) -> Result<()> {
         session_id: session_id.clone(),
         closed: closed.clone(),
         routing: routing.clone(),
+        generation,
+        decoder: Arc::new(Mutex::new(Utf8Decoder::default())),
+        connect_cancelled: cancel_rx.clone(),
         host: config.host.clone(),
         port: config.port,
         reject: reject.clone(),
-        trust_new_host: config.trust_new_host_key,
-        trust_changed_host: config.trust_changed_host_key,
     };
-    let mut client_config = Config::default();
-    // 终端是长连接，inactivity_timeout 会让长时间挂机的会话被断开。
-    // 但完全没有超时又会让半开连接（NAT 静默丢包、对端宕机）永远挂着：
-    // 界面一直显示"已连接"、输入无反应、也没有任何报错。
-    // 改用 keepalive：心跳要确保"服务器收到"，才能既防 NAT 静默丢包又不误杀活跃会话。
-    // russh 会在收到服务器任意回包（含对心跳的 REQUEST_FAILURE 应答）时清零超时计数，
-    // 所以这里缩短间隔以穿透 NAT 空闲超时，同时放宽容忍次数，避免服务器短暂高负载时
-    // 连续几次没回包就把仍可用的会话判死——那会让用户正打字的会话突然无法输入。
-    client_config.inactivity_timeout = None;
-    client_config.keepalive_interval = Some(Duration::from_secs(20));
-    client_config.keepalive_max = 5;
-    client_config.nodelay = true;
+    // 禁用空闲超时并启用 keepalive，避免误杀长连接，同时及时发现半开连接。
+    let client_config = Config {
+        inactivity_timeout: None,
+        keepalive_interval: Some(Duration::from_secs(20)),
+        keepalive_max: 5,
+        nodelay: true,
+        ..Config::default()
+    };
 
-    let result = async {
-        // TCP 能连上但 SSH 握手卡死时（对端不响应、防火墙半开）不能无限等待
-        let connect_fut = client::connect(
-            Arc::new(client_config),
-            (config.host.as_str(), config.port),
-            handler,
-        );
-        let mut handle = tokio::time::timeout(CONNECT_TIMEOUT, connect_fut)
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "连接 {}:{} 超时（{} 秒内未完成 SSH 握手）",
-                    config.host,
-                    config.port,
-                    CONNECT_TIMEOUT.as_secs()
+    let mut cancelled_rx = cancel_rx.clone();
+    let result = timeout(CONNECT_TIMEOUT, async {
+        tokio::select! {
+            biased;
+            _ = cancelled_rx.changed() => Ok::<bool, anyhow::Error>(false),
+            work = async {
+                let mut handle = client::connect(
+                    Arc::new(client_config),
+                    (config.host.as_str(), config.port),
+                    handler,
                 )
-            })?
-            .with_context(|| format!("无法连接 {}:{}", config.host, config.port))?;
+                .await
+                .with_context(|| format!("无法连接 {}:{}", config.host, config.port))?;
 
-        authenticate(&mut handle, &config).await?;
+                authenticate(&mut handle, &config).await?;
 
-        // 认证完成后明文密码就不再需要了：置 None 会 drop 掉 Zeroizing，
-        // 自动把堆内存里的密码字节清零（不是仅丢弃引用），避免它跟着会话
-        // 在整个连接生命周期里一直留在内存中。
-        config.password = None;
-        config.secret_id = None;
+                // 认证完成后明文密码就不再需要了：置 None 会 drop 掉 Zeroizing。
+                config.password = None;
+                config.secret_id = None;
 
-        let channel = handle.channel_open_session().await?;
-        // 标记这是终端通道，只有它的数据推给 xterm
-        routing.set_terminal(channel.id());
-        // 前端 xterm 默认 80x24；实际尺寸随后由 ssh_resize 同步
-        channel
-            .request_pty(false, "xterm-256color", 80, 24, 0, 0, &[])
-            .await?;
-        channel.request_shell(true).await?;
+                let mut channel = handle.channel_open_session().await?;
+                routing.set_terminal(channel.id());
+                channel
+                    .request_pty(false, "xterm-256color", 80, 24, 0, 0, &[])
+                    .await?;
+                channel.request_shell(true).await?;
 
-        if let Ok(mut sessions) = SESSIONS.lock() {
-            sessions.insert(
-                config.id.clone(),
-                SshSession {
-                    handle: Arc::new(handle),
-                    channel: Arc::new(AsyncMutex::new(channel)),
-                    closed: closed.clone(),
-                    routing: routing.clone(),
-                },
-            );
+                // request_shell 只是把请求放入发送队列；必须等服务器确认后才报告 connected。
+                timeout(CHANNEL_OP_TIMEOUT, async {
+                    loop {
+                        match channel.wait().await {
+                            Some(russh::ChannelMsg::Success) => return Ok::<(), anyhow::Error>(()),
+                            Some(russh::ChannelMsg::Failure) => bail!("服务器拒绝 shell 请求"),
+                            Some(russh::ChannelMsg::Close) | None => bail!("服务器关闭了 shell 通道"),
+                            Some(_) => {}
+                        }
+                    }
+                })
+                .await
+                .context("等待服务器确认 shell 超时")??;
+
+                if *cancel_rx.borrow() || closed.load(Ordering::SeqCst) {
+                    return Ok(false);
+                }
+
+                // russh 会先把每个数据包放进 channel 的有界 receiver，再调用 Handler。
+                // 不排空这个 receiver，累计 100 条后就会堵住整个会话事件循环。
+                let (mut reader, writer) = channel.split();
+                tokio::spawn(async move {
+                    while reader.wait().await.is_some() {}
+                });
+
+                let _lifecycle = LIFECYCLE_LOCK.lock().map_err(|_| anyhow!("会话生命周期锁已损坏"))?;
+                if LATEST_GENERATIONS
+                    .lock()
+                    .map_err(|_| anyhow!("代次表已损坏"))?
+                    .get(&config.id)
+                    .copied()
+                    != Some(generation)
+                    || *cancel_rx.borrow()
+                {
+                    return Ok(false);
+                }
+                let mut sessions = SESSIONS.lock().map_err(|_| anyhow!("会话表已损坏"))?;
+                if *cancel_rx.borrow() || closed.load(Ordering::SeqCst) {
+                    return Ok(false);
+                }
+                sessions.insert(
+                    config.id.clone(),
+                    SshSession {
+                        handle: Arc::new(handle),
+                        channel: Arc::new(AsyncMutex::new(writer)),
+                        closed: closed.clone(),
+                        routing: routing.clone(),
+                        generation,
+                        sink: sink.clone(),
+                        lock_scope: format!("{}|{}|{}", config.host.to_ascii_lowercase(), config.port, config.username),
+                    },
+                );
+                Ok::<bool, anyhow::Error>(true)
+            } => work,
         }
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
+    })
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "连接 {}:{} 超时（{} 秒内未完成 SSH 握手、认证或 shell 启动）",
+            host,
+            port,
+            CONNECT_TIMEOUT.as_secs()
+        )
+    })
+    .unwrap_or_else(Err);
 
+    let _lifecycle = LIFECYCLE_LOCK
+        .lock()
+        .map_err(|_| anyhow!("会话生命周期锁已损坏"))?;
+    if let Ok(mut pending) = PENDING_CONNECTIONS.lock()
+        && pending
+            .get(&session_id)
+            .is_some_and(|(id, _)| *id == generation)
+    {
+        pending.remove(&session_id);
+    }
+
+    if *cancel_rx.borrow() {
+        return Ok(());
+    }
+    if closed.load(Ordering::SeqCst) && result.as_ref().ok() == Some(&false) {
+        sink.status(
+            &session_id,
+            generation,
+            "error",
+            Some("服务器在 shell 启动完成前关闭了连接".into()),
+        );
+        sink.closed(&session_id, generation);
+        return Ok(());
+    }
     if let Err(err) = result {
         // 主机密钥校验失败时，russh 只会给一句笼统的错误，
         // 真正的差异说明放在 reject 里，优先用它
@@ -553,10 +1007,18 @@ pub async fn connect(sink: Sink, mut config: SessionConfig) -> Result<()> {
             .ok()
             .and_then(|m| m.clone())
             .unwrap_or_else(|| format!("{err:#}"));
-        sink.status(&session_id, "error", Some(message));
+        sink.status(&session_id, generation, "error", Some(message));
         closed.store(true, Ordering::SeqCst);
-    } else {
-        sink.status(&session_id, "connected", None);
+    } else if result.unwrap_or(false) && !closed.load(Ordering::SeqCst) {
+        // 与 disconnect 的取消/移除顺序串行化，避免先发 closed 再发 connected。
+        if let Ok(sessions) = SESSIONS.lock()
+            && !*cancel_rx.borrow()
+            && sessions
+                .get(&session_id)
+                .is_some_and(|s| s.generation == generation)
+        {
+            sink.status(&session_id, generation, "connected", None);
+        }
     }
     Ok(())
 }
@@ -567,25 +1029,41 @@ pub async fn connect(sink: Sink, mut config: SessionConfig) -> Result<()> {
 /// 这里对每条会话发标准的 SSH disconnect，让远端立刻释放。
 /// 事件走 QuietSink——窗口都要关了，没必要再往前端推状态。
 pub async fn disconnect_all() {
-    let ids: Vec<String> = match SESSIONS.lock() {
+    let mut ids: Vec<String> = match SESSIONS.lock() {
         Ok(sessions) => sessions.keys().cloned().collect(),
         Err(_) => return,
     };
+    if let Ok(pending) = PENDING_CONNECTIONS.lock() {
+        ids.extend(pending.keys().cloned());
+    }
+    ids.sort();
+    ids.dedup();
     if ids.is_empty() {
         return;
     }
-    let sink: Sink = Arc::new(QuietSink);
-    for id in ids {
-        let _ = disconnect(&sink, &id).await;
-    }
+    let sink: Arc<dyn EventSink> = Arc::new(QuietSink);
+    let tasks: Vec<_> = ids
+        .into_iter()
+        .map(|id| {
+            let sink = sink.clone();
+            tokio::spawn(async move { disconnect(&sink, &id).await })
+        })
+        .collect();
+    let _ = timeout(DISCONNECT_TIMEOUT + Duration::from_secs(1), async {
+        for task in tasks {
+            let _ = task.await;
+        }
+    })
+    .await;
 }
 
 /// 测试连接专用的静默事件口：不往前端发任何事件
 struct QuietSink;
 impl EventSink for QuietSink {
-    fn status(&self, _session_id: &str, _status: &str, _message: Option<String>) {}
-    fn data(&self, _session_id: &str, _data: &str) {}
-    fn closed(&self, _session_id: &str) {}
+    fn status(&self, _session_id: &str, _generation: u64, _status: &str, _message: Option<String>) {
+    }
+    fn data(&self, _session_id: &str, _generation: u64, _data: &str) {}
+    fn closed(&self, _session_id: &str, _generation: u64) {}
 }
 
 /// 真实测试连接：完成 TCP + SSH 握手 + 主机密钥校验 + 认证后立即断开。
@@ -593,6 +1071,7 @@ impl EventSink for QuietSink {
 /// 成功返回可读提示（含端口/认证方式），失败返回具体原因。
 pub async fn test_connection(config: &SessionConfig) -> Result<String> {
     let sink: Sink = Arc::new(QuietSink);
+    let (_, connect_cancelled) = watch::channel(false);
     let closed = Arc::new(AtomicBool::new(false));
     let routing = RoutingState::default();
     let reject: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -601,32 +1080,43 @@ pub async fn test_connection(config: &SessionConfig) -> Result<String> {
         session_id: config.id.clone(),
         closed: closed.clone(),
         routing: routing.clone(),
+        generation: NEXT_GENERATION.fetch_add(1, Ordering::SeqCst),
+        decoder: Arc::new(Mutex::new(Utf8Decoder::default())),
+        connect_cancelled,
         host: config.host.clone(),
         port: config.port,
         reject: reject.clone(),
-        trust_new_host: false,
-        trust_changed_host: false,
     };
-    let mut client_config = Config::default();
-    client_config.inactivity_timeout = None;
-    client_config.nodelay = true;
+    let client_config = Config {
+        inactivity_timeout: None,
+        nodelay: true,
+        ..Config::default()
+    };
 
-    let result = async {
-        let connect_fut = client::connect(
+    let result = timeout(CONNECT_TIMEOUT, async {
+        let mut handle = client::connect(
             Arc::new(client_config),
             (config.host.as_str(), config.port),
             handler,
-        );
-        let mut handle = tokio::time::timeout(CONNECT_TIMEOUT, connect_fut)
-            .await
-            .map_err(|_| anyhow!("连接超时（{} 秒内未完成 SSH 握手）", CONNECT_TIMEOUT.as_secs()))?
-            .with_context(|| format!("无法连接 {}:{}", config.host, config.port))?;
+        )
+        .await
+        .with_context(|| format!("无法连接 {}:{}", config.host, config.port))?;
         authenticate(&mut handle, config).await?;
         // 认证成功即断开（disconnect 失败无所谓，句柄 drop 会关闭底层连接）
-        let _ = handle.disconnect(russh::Disconnect::ByApplication, "test ok", "en").await;
+        let _ = timeout(
+            DISCONNECT_TIMEOUT,
+            handle.disconnect(russh::Disconnect::ByApplication, "test ok", "en"),
+        )
+        .await;
         Ok::<(), anyhow::Error>(())
-    }
-    .await;
+    })
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "连接超时（{} 秒内未完成 SSH 握手或认证）",
+            CONNECT_TIMEOUT.as_secs()
+        )
+    })?;
 
     match result {
         Ok(()) => Ok(format!(
@@ -639,85 +1129,211 @@ pub async fn test_connection(config: &SessionConfig) -> Result<String> {
                 .ok()
                 .and_then(|m| m.clone())
                 .unwrap_or_else(|| format!("{err:#}"));
-            // 未知主机：测试连接不替用户做信任决定，转成人话让他去工作区正式连接时确认
-            if let Some(fp) = message.strip_prefix(HOSTKEY_UNKNOWN_PREFIX) {
-                bail!(
-                    "首次连接该主机，主机指纹 {fp}。请在工作区里连接一次并在弹窗中核对确认。"
-                );
-            }
-            // 指纹变化属于高危事件，测试连接更不该静默替用户决定
-            if let Some(fp) = message.strip_prefix(HOSTKEY_CHANGED_PREFIX) {
-                bail!(
-                    "主机指纹与 known_hosts 记录不一致（当前指纹 {fp}）。\
-                     若确认是服务器重装系统，请在工作区里连接并按提示确认替换。"
-                );
-            }
             bail!(message)
         }
     }
 }
 
 pub async fn write(session_id: &str, data: String) -> Result<()> {
+    write_generation(session_id, 0, data).await
+}
+
+pub async fn write_generation(
+    session_id: &str,
+    expected_generation: u64,
+    data: String,
+) -> Result<()> {
     // 之前会话不存在时静默返回 Ok，导致服务器重启/链路被判定断开后，
     // 前端界面看着还"连着"，打字全部石沉大海、没有提示也不会重连。
     // 现在明确报错，让前端能感知写入失败并触发自动重连。
-    let (channel, closed) = {
+    let (channel, closed, sink, generation) = {
         let sessions = SESSIONS.lock().map_err(|_| anyhow!("会话表已损坏"))?;
-        sessions
+        let session = sessions
             .get(session_id)
-            .map(|s| (s.channel.clone(), s.closed.clone()))
-            .ok_or_else(|| anyhow!("会话不存在或已断开"))?
+            .ok_or_else(|| anyhow!("会话不存在或已断开"))?;
+        (
+            session.channel.clone(),
+            session.closed.clone(),
+            session.sink.clone(),
+            session.generation,
+        )
+    };
+    if expected_generation != 0 && expected_generation != generation {
+        bail!("写入来自已过期的会话代次");
+    }
+    if closed.load(Ordering::SeqCst) {
+        bail!("会话已断开");
+    }
+    let channel = match timeout(CHANNEL_OP_TIMEOUT, channel.lock()).await {
+        Ok(channel) => channel,
+        Err(_) => {
+            mark_closed(&sink, session_id, generation, &closed);
+            bail!("终端写入队列超时，连接已断开");
+        }
     };
     if closed.load(Ordering::SeqCst) {
         bail!("会话已断开");
     }
-    let channel = channel.lock().await;
-    channel.data_bytes(Bytes::from(data)).await?;
-    Ok(())
+    match timeout(CHANNEL_OP_TIMEOUT, channel.data_bytes(Bytes::from(data))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
+            mark_closed(&sink, session_id, generation, &closed);
+            Err(err).context("终端写入失败")
+        }
+        Err(_) => {
+            mark_closed(&sink, session_id, generation, &closed);
+            bail!("终端写入超时，连接已断开");
+        }
+    }
 }
 
 pub async fn resize(session_id: &str, cols: u32, rows: u32) -> Result<()> {
-    let channel = {
+    resize_generation(session_id, 0, cols, rows).await
+}
+
+pub async fn resize_generation(
+    session_id: &str,
+    expected_generation: u64,
+    cols: u32,
+    rows: u32,
+) -> Result<()> {
+    let session = {
         let sessions = SESSIONS.lock().map_err(|_| anyhow!("会话表已损坏"))?;
-        sessions.get(session_id).map(|s| s.channel.clone())
+        sessions.get(session_id).map(|s| {
+            (
+                s.channel.clone(),
+                s.closed.clone(),
+                s.sink.clone(),
+                s.generation,
+            )
+        })
     };
-    if let Some(channel) = channel {
-        let channel = channel.lock().await;
-        channel.window_change(cols, rows, 0, 0).await?;
+    let Some((channel, closed, sink, generation)) = session else {
+        return Ok(());
+    };
+    if expected_generation != 0 && expected_generation != generation {
+        bail!("缩放来自已过期的会话代次");
     }
-    Ok(())
+    let channel = match timeout(CHANNEL_OP_TIMEOUT, channel.lock()).await {
+        Ok(channel) => channel,
+        Err(_) => {
+            mark_closed(&sink, session_id, generation, &closed);
+            bail!("终端缩放队列超时，连接已断开");
+        }
+    };
+    match timeout(CHANNEL_OP_TIMEOUT, channel.window_change(cols, rows, 0, 0)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
+            mark_closed(&sink, session_id, generation, &closed);
+            Err(err).context("终端缩放失败")
+        }
+        Err(_) => {
+            mark_closed(&sink, session_id, generation, &closed);
+            bail!("终端缩放超时，连接已断开");
+        }
+    }
 }
 
 pub async fn disconnect(sink: &Sink, session_id: &str) -> Result<()> {
+    disconnect_generation(sink, session_id, 0).await
+}
+
+pub async fn disconnect_generation(
+    sink: &Sink,
+    session_id: &str,
+    expected_generation: u64,
+) -> Result<()> {
     let session = {
+        let _lifecycle = LIFECYCLE_LOCK
+            .lock()
+            .map_err(|_| anyhow!("会话生命周期锁已损坏"))?;
+        if expected_generation != 0 {
+            let latest = LATEST_GENERATIONS
+                .lock()
+                .map_err(|_| anyhow!("代次表已损坏"))?
+                .get(session_id)
+                .copied();
+            if latest.is_none_or(|current| expected_generation >= current) {
+                record_disconnect_generation(session_id, expected_generation)?;
+            }
+            let current = SESSIONS
+                .lock()
+                .map_err(|_| anyhow!("会话表已损坏"))?
+                .get(session_id)
+                .is_some_and(|s| s.generation == expected_generation);
+            let pending = PENDING_CONNECTIONS
+                .lock()
+                .map_err(|_| anyhow!("连接表已损坏"))?
+                .get(session_id)
+                .is_some_and(|(generation, _)| *generation == expected_generation);
+            if latest != Some(expected_generation) || (!current && !pending) {
+                return Ok(());
+            }
+        }
+        if let Ok(mut pending) = PENDING_CONNECTIONS.lock()
+            && let Some((generation, cancel)) = pending.remove(session_id)
+            && (expected_generation == 0 || generation == expected_generation)
+        {
+            let _ = cancel.send(true);
+        }
         let mut sessions = SESSIONS.lock().map_err(|_| anyhow!("会话表已损坏"))?;
         sessions.remove(session_id)
     };
-    if let Some(session) = session {
-        // 先置位再关通道：channel_close / disconnected 回调就不会再发一次 closed
-        session.closed.store(true, Ordering::SeqCst);
-        {
-            let channel = session.channel.lock().await;
-            let _ = channel.close().await;
+    let Some(session) = session else {
+        return Ok(());
+    };
+    // 先置位再关通道：旧 Handler 回调不能重复发 closed，也不能影响新连接。
+    session.closed.store(true, Ordering::SeqCst);
+    let generation = session.generation;
+    let channel = session.channel.clone();
+    let handle = session.handle.clone();
+    let close = async move {
+        if let Ok(channel) = timeout(DISCONNECT_TIMEOUT, channel.lock()).await {
+            let _ = timeout(DISCONNECT_TIMEOUT, channel.close()).await;
         }
-        let _ = session
-            .handle
-            .disconnect(Disconnect::ByApplication, "", "English")
-            .await;
-    }
-    // 前端需要在主动断开时也收到 closed（mock 驱动同样发这个事件）
-    sink.closed(session_id);
-    sink.status(session_id, "closed", None);
+    };
+    let disconnect = async move {
+        let _ = timeout(
+            DISCONNECT_TIMEOUT,
+            handle.disconnect(Disconnect::ByApplication, "", "English"),
+        )
+        .await;
+    };
+    let _ = tokio::join!(close, disconnect);
+    crate::monitor::forget(session_id);
+    sink.closed(session_id, generation);
+    sink.status(session_id, generation, "closed", None);
     Ok(())
+}
+
+pub fn session_lock_scope(session_id: &str) -> Result<String> {
+    let sessions = SESSIONS.lock().map_err(|_| anyhow!("会话表已损坏"))?;
+    let session = sessions
+        .get(session_id)
+        .ok_or_else(|| anyhow!("会话不存在或已断开"))?;
+    if session.closed.load(Ordering::SeqCst) {
+        bail!("会话已断开: {}", session_id);
+    }
+    Ok(session.lock_scope.clone())
 }
 
 /// 供 SFTP/监控模块使用：取出会话 handle 与路由状态。
 /// handle 用 Arc 共享，channel_open_session 只需 &self，可安全跨 await。
 pub fn session_handle(session_id: &str) -> Result<(Arc<SessionHandle>, RoutingState)> {
+    session_handle_generation(session_id, 0)
+}
+
+pub fn session_handle_generation(
+    session_id: &str,
+    expected_generation: u64,
+) -> Result<(Arc<SessionHandle>, RoutingState)> {
     let sessions = SESSIONS.lock().map_err(|_| anyhow!("会话表已损坏"))?;
     let s = sessions
         .get(session_id)
         .ok_or_else(|| anyhow!("会话不存在或已断开: {}", session_id))?;
+    if expected_generation != 0 && expected_generation != s.generation {
+        bail!("操作来自已过期的会话代次");
+    }
     if s.closed.load(Ordering::SeqCst) {
         bail!("会话已断开: {}", session_id);
     }
@@ -730,7 +1346,9 @@ pub async fn open_subchannel(
     handle: &SessionHandle,
     routing: &RoutingState,
 ) -> Result<Channel<Msg>> {
-    let channel = handle.channel_open_session().await?;
+    let channel = timeout(CHANNEL_OP_TIMEOUT, handle.channel_open_session())
+        .await
+        .map_err(|_| anyhow!("打开 SSH 子通道超时"))??;
     routing.reserve(channel.id());
     Ok(channel)
 }
@@ -745,19 +1363,63 @@ pub use RoutingState as ChannelRouting;
 /// 在子通道上执行一条远程命令并收集完整输出（stdout+stderr），带超时。
 /// 供资源采集使用；子通道数据不会进入终端。
 pub async fn exec_capture(session_id: &str, command: &str) -> Result<String> {
-    use tokio::io::AsyncReadExt;
+    exec_capture_generation(session_id, 0, command).await
+}
+
+pub async fn exec_capture_generation(
+    session_id: &str,
+    expected_generation: u64,
+    command: &str,
+) -> Result<String> {
     use tokio::time::{Duration, timeout};
 
-    let (handle, routing) = session_handle(session_id)?;
-    let channel = open_subchannel(&handle, &routing).await?;
+    const MAX_EXEC_BYTES: usize = 1024 * 1024;
+    let (handle, routing) = session_handle_generation(session_id, expected_generation)?;
+    let mut channel = open_subchannel(&handle, &routing).await?;
     let id = channel.id();
-    channel.exec(true, command).await?;
-
-    let mut stream = channel.into_stream();
-    let mut buf = Vec::new();
-    let read = timeout(Duration::from_secs(12), stream.read_to_end(&mut buf)).await;
+    let result = match timeout(Duration::from_secs(12), async {
+        timeout(CHANNEL_OP_TIMEOUT, channel.exec(true, command))
+            .await
+            .map_err(|_| anyhow!("远程命令启动超时: {}", command))??;
+        let mut buf = Vec::new();
+        let mut succeeded = false;
+        loop {
+            let message = channel
+                .wait()
+                .await
+                .ok_or_else(|| anyhow!("远程命令通道提前关闭"))?;
+            match message {
+                russh::ChannelMsg::Success => succeeded = true,
+                russh::ChannelMsg::Failure => bail!("服务器拒绝执行远程命令: {}", command),
+                russh::ChannelMsg::Data { data } => {
+                    if buf.len() + data.len() > MAX_EXEC_BYTES {
+                        bail!("远程命令输出超过上限 {} MB", MAX_EXEC_BYTES / 1048576);
+                    }
+                    buf.extend_from_slice(&data);
+                }
+                russh::ChannelMsg::ExitStatus { exit_status } => {
+                    if exit_status != 0 {
+                        bail!("远程命令退出码 {exit_status}: {}", command);
+                    }
+                }
+                russh::ChannelMsg::Eof | russh::ChannelMsg::Close => {
+                    if !succeeded {
+                        bail!("远程命令未获服务器确认: {}", command);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok::<Vec<u8>, anyhow::Error>(buf)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!("远程命令超时: {}", command)),
+    };
     routing.release(id);
-    read.map_err(|_| anyhow!("远程命令超时: {}", command))??;
+    let buf = result?;
 
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -797,28 +1459,94 @@ mod tests {
             "# 注释行不该被动\n\
              example.com {KEY}\n\
              192.168.1.9 {KEY}\n\
-             localhost {KEY}\n"
+             localhost,alias.example {KEY}\n"
         );
         std::fs::write(&path, &content).unwrap();
 
-        assert_eq!(forget_known_hosts_path("localhost", 22, &key(), &path).unwrap(), 1);
+        assert_eq!(
+            forget_known_hosts_path("localhost", 22, &key(), &path).unwrap(),
+            1
+        );
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(after.contains("# 注释行不该被动"), "注释行被误删: {after}");
-        assert!(after.contains("example.com"), "其它主机的记录被误删: {after}");
+        assert!(
+            after.contains("example.com"),
+            "其它主机的记录被误删: {after}"
+        );
         assert!(!after.contains("localhost"), "目标行没被删掉: {after}");
+        assert!(
+            after.contains("alias.example"),
+            "同一行的其它别名必须保留: {after}"
+        );
 
         // 没有记录时不应改动文件
-        assert_eq!(forget_known_hosts_path("nope.example", 22, &key(), &path).unwrap(), 0);
+        assert_eq!(
+            forget_known_hosts_path("nope.example", 22, &key(), &path).unwrap(),
+            0
+        );
 
         // 非 22 端口用 [host]:port 形式匹配
         let p2 = temp_path("port");
         std::fs::write(&p2, format!("[myhost]:2222 {KEY}\nother.example {KEY}\n")).unwrap();
-        assert_eq!(forget_known_hosts_path("myhost", 2222, &key(), &p2).unwrap(), 1);
+        assert_eq!(
+            forget_known_hosts_path("myhost", 2222, &key(), &p2).unwrap(),
+            1
+        );
         let after2 = std::fs::read_to_string(&p2).unwrap();
         assert!(after2.contains("other.example"), "其它主机被误删: {after2}");
         assert!(!after2.contains("myhost"), "目标行没被删掉: {after2}");
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn revoked_host_key_is_never_relearned() {
+        let path = temp_path("revoked");
+        std::fs::write(&path, format!("@revoked localhost {KEY}\n")).unwrap();
+        assert!(revoked_key_matches("localhost", 22, &key(), &path));
+        assert!(!revoked_key_matches("other.example", 22, &key(), &path));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn revoked_host_patterns_and_hashes_are_scoped() {
+        assert!(host_field_matches("*.example.com", "prod.example.com"));
+        assert!(host_field_matches("*.EXAMPLE.COM", "PROD.EXAMPLE.COM"));
+        assert!(!host_field_matches("!*.example.com", "prod.other.com"));
+        assert!(!host_field_matches("*.example.com", "prod.other.com"));
+        assert!(host_field_matches(
+            "*.example.com,!dev.example.com",
+            "prod.example.com"
+        ));
+        assert!(!host_field_matches(
+            "*.example.com,!dev.example.com",
+            "dev.example.com"
+        ));
+        let mut mac = Hmac::<Sha1>::new_from_slice(b"salt").unwrap();
+        mac.update(b"other.example");
+        let hash = B64.encode(mac.finalize().into_bytes());
+        let field = format!("|1|{}|{}", B64.encode(b"salt"), hash);
+        assert!(host_field_matches(&field, "other.example"));
+        assert!(host_field_matches(&field, "OTHER.EXAMPLE"));
+        assert!(!host_field_matches(&field, "localhost"));
+    }
+
+    #[test]
+    fn utf8_decoder_preserves_characters_split_across_packets() {
+        let mut decoder = Utf8Decoder::default();
+        assert_eq!(decoder.decode(&"你".as_bytes()[..1]), "");
+        assert_eq!(decoder.decode(&"你".as_bytes()[1..]), "你");
+        assert_eq!(decoder.decode("好".as_bytes()), "好");
+        assert_eq!(decoder.decode(&[0xf0, 0x9f]), "");
+        assert_eq!(decoder.decode(&[0x98, 0x80]), "😀");
+    }
+
+    #[test]
+    fn utf8_decoder_replaces_invalid_bytes_without_losing_tail() {
+        let mut decoder = Utf8Decoder::default();
+        assert_eq!(decoder.decode(&[b'a', 0xff, b'b']), "a\u{FFFD}b");
+        assert_eq!(decoder.decode(&[0xf0, 0x9f]), "");
+        assert_eq!(decoder.decode(&[0x98, 0x80]), "😀");
     }
 }

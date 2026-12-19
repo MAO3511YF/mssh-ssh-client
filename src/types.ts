@@ -97,14 +97,14 @@ export interface Preferences {
   terminalAutoReconnect: boolean;
   /** 选中终端文本自动复制 */
   terminalCopyOnSelect: boolean;
-  /** 终端响铃 */
-  terminalBell: boolean;
   /** 鼠标中键行为 */
   terminalMiddleClick: "none" | "paste";
-  /** 拦截 Ctrl+V 从剪贴板粘贴 */
+  /** 允许从系统剪贴板读取并粘贴（所有粘贴方式统一接管） */
   terminalCtrlVPaste: boolean;
   /** 终端 cd 切换目录时，文件面板远端目录跟随跳转 */
   terminalFollowCd: boolean;
+  /** 文件面板与编辑器是否显示以点开头的隐藏文件和目录 */
+  showHiddenFiles: boolean;
   /** 最大缓存行数 */
   terminalScrollback: number;
   /** 终端字体 font-family（空串=内置等宽字体栈） */
@@ -117,6 +117,8 @@ export interface Preferences {
   editorTabSize: number;
   /** 编辑器自动换行 */
   editorWordWrap: boolean;
+  /** 本地草稿保存目录（空串=应用默认私有目录 drafts） */
+  draftDir: string;
   /** 编辑器内快捷键（可在设置里逐项修改） */
   editorShortcuts: Record<EditorShortcutId, string>;
   /** 搜索命令 */
@@ -150,16 +152,17 @@ export const DEFAULT_PREFERENCES: Preferences = {
   terminalRightPaste: true,
   terminalAutoReconnect: true,
   terminalCopyOnSelect: false,
-  terminalBell: false,
   terminalMiddleClick: "none",
   terminalCtrlVPaste: true,
   terminalFollowCd: true,
+  showHiddenFiles: false,
   terminalScrollback: 3000,
   terminalFont: "",
   terminalFontSize: 12.5,
   editorFontSize: 12,
   editorTabSize: 2,
   editorWordWrap: true,
+  draftDir: "",
   editorShortcuts: { ...DEFAULT_EDITOR_SHORTCUTS },
   search: "Ctrl+K",
   newConnection: "Ctrl+N",
@@ -293,31 +296,47 @@ export interface Driver {
   write(sessionId: string, data: string): void;
   resize(sessionId: string, cols: number, rows: number): void;
   disconnect(sessionId: string): Promise<void>;
+  connectionGeneration?(sessionId: string): number;
 
   // ===== SFTP 文件传输 =====
   /** 把远端路径解析为服务器真实绝对路径（不存在会报错） */
-  sftpCanonicalize(sessionId: string, path: string): Promise<string>;
-  sftpList(sessionId: string, path: string): Promise<RemoteFileEntry[]>;
-  sftpRead(sessionId: string, path: string): Promise<FileContent>;
+  sftpCanonicalize(sessionId: string, path: string, generation?: number): Promise<string>;
+  sftpList(sessionId: string, path: string, generation?: number): Promise<RemoteFileEntry[]>;
+  sftpRead(sessionId: string, path: string, generation?: number): Promise<FileContent>;
+  sftpReadTransfer(sessionId: string, path: string, generation?: number): Promise<FileContent>;
   /** data 为原始字节的 base64 编码（用 btoa/atob 处理） */
-  sftpWrite(sessionId: string, path: string, dataBase64: string): Promise<number>;
-  sftpRename(sessionId: string, from: string, to: string): Promise<void>;
-  sftpRemove(sessionId: string, path: string, isDir: boolean): Promise<void>;
-  sftpCreate(sessionId: string, path: string, isDir: boolean): Promise<void>;
+  sftpWrite(sessionId: string, path: string, dataBase64: string, generation?: number): Promise<number>;
+  sftpWriteNew(sessionId: string, path: string, dataBase64: string, generation?: number): Promise<number>;
+  sftpRename(sessionId: string, from: string, to: string, generation?: number, overwrite?: boolean): Promise<void>;
+  sftpRemove(sessionId: string, path: string, isDir: boolean, generation?: number): Promise<void>;
+  sftpCreate(sessionId: string, path: string, isDir: boolean, generation?: number): Promise<void>;
 
   // ===== 本地文件系统 =====
   fsHome(): Promise<string>;
   /** 当前用户桌面目录（本地文件面板默认落点，动态解析而非硬编码） */
   fsDesktop(): Promise<string>;
+  /** Clear a session-local denial only after an explicit user retry. */
+  fsClearLocalDenial(path: string, operation?: "浏览" | "读取" | "写入" | "重命名" | "删除"): Promise<void>;
+  fsExists(path: string): Promise<boolean>;
   fsList(path: string): Promise<RemoteFileEntry[]>;
   fsRead(path: string): Promise<FileContent>;
+  fsValidateUpload(name: string, dataBase64: string): Promise<void>;
   fsWrite(path: string, data: string): Promise<number>;
-  fsRename(from: string, to: string): Promise<void>;
+  /** Atomic create-new local write; rejects an existing path instead of replacing it. */
+  fsWriteNew(path: string, data: string): Promise<number>;
+  fsRename(from: string, to: string, overwrite?: boolean): Promise<void>;
   fsRemove(path: string, isDir: boolean): Promise<void>;
   fsCreate(path: string, isDir: boolean): Promise<void>;
 
+  // ===== 本地草稿持久化（应用私有目录，无需文件授权） =====
+  draftDirDefault(): Promise<string>;
+  draftLoad(dir: string): Promise<EditorFile[]>;
+  draftSave(dir: string, files: EditorFile[]): Promise<void>;
+  /** 弹系统文件夹选择器；用户取消返回 null。current 仅作默认定位目录 */
+  draftPickDir(current: string): Promise<string | null>;
+
   // ===== 资源监控 =====
-  collectMonitor(sessionId: string): Promise<MonitorSnapshot>;
+  collectMonitor(sessionId: string, generation?: number): Promise<MonitorSnapshot>;
 
   // ===== 凭据（密码不落 localStorage）=====
   /** 把密码交给系统加密存储（Windows DPAPI），只在当前用户下可解密 */

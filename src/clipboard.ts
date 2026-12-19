@@ -1,22 +1,20 @@
 /**
  * 剪贴板统一封装。
  *
- * Tauri 环境走官方 clipboard-manager 插件（Rust 层直接读写系统剪贴板），
+ * Tauri 环境读取经后端授权，写入走官方 clipboard-manager 插件；
  * 不会触发 WebView2 的「tauri.localhost 想要查看剪贴板」权限弹窗；
  * 浏览器预览（mock 模式）回退到 navigator.clipboard。
  */
+import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "./windowControl";
 
 async function nativeClipboard() {
-  const { readText, writeText } = await import("@tauri-apps/plugin-clipboard-manager");
-  return { readText, writeText };
+  const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+  return { writeText };
 }
 
 export async function clipboardReadText(): Promise<string> {
-  if (isTauri()) {
-    const { readText } = await nativeClipboard();
-    return readText();
-  }
+  if (isTauri()) return invoke<string>("clipboard_read_text");
   return navigator.clipboard.readText();
 }
 

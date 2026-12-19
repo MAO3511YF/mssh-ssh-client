@@ -8,13 +8,46 @@ pub mod ssh;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::webview::PermissionResponse;
+use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+
+fn navigation_allowed(url: &Url) -> bool {
+    if url.scheme() == "about" {
+        return url.as_str() == "about:blank";
+    }
+    if url.scheme() == "tauri" {
+        return url.host_str() == Some("localhost")
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none();
+    }
+    if matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost") {
+        return url.port().is_none() && url.username().is_empty() && url.password().is_none();
+    }
+    cfg!(debug_assertions)
+        && matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
 
 /// 前端标题栏没有 data-tauri-drag-region（前端代码保持不变）。
 /// 由后端注入脚本给 .topbar 打上拖拽标记，这样无边框窗口仍可拖动，
 /// 而按钮、输入框等子元素保持可交互。
 const DRAG_REGION_SCRIPT: &str = r#"
 (function () {
+  try {
+    var clipboard = navigator.clipboard;
+    if (clipboard) {
+      var denied = function () { return Promise.reject(new Error('Clipboard access requires native confirmation')); };
+      var targets = [clipboard, Object.getPrototypeOf(clipboard)];
+      for (var i = 0; i < targets.length; i += 1) {
+        if (!targets[i]) continue;
+        try {
+          Object.defineProperty(targets[i], 'readText', { value: denied, writable: false, configurable: false });
+          Object.defineProperty(targets[i], 'read', { value: denied, writable: false, configurable: false });
+        } catch (_) {}
+      }
+    }
+  } catch (_) {}
   function mark() {
     var bar = document.querySelector('.topbar');
     if (!bar) return false;
@@ -61,6 +94,8 @@ pub fn run() {
         }))
         // 剪贴板走原生 IPC，不再用 navigator.clipboard（会触发 WebView2 权限弹窗）
         .plugin(tauri_plugin_clipboard_manager::init())
+        // 原生文件夹选择器：仅开放 open（选择目录）权限
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             commands::ssh_connect,
             commands::ssh_test,
@@ -70,19 +105,29 @@ pub fn run() {
             commands::sftp_canonicalize,
             commands::sftp_list,
             commands::sftp_read,
+            commands::sftp_read_transfer,
             commands::sftp_write,
+            commands::sftp_write_new,
             commands::sftp_rename,
             commands::sftp_remove,
             commands::sftp_create,
             commands::monitor_collect,
+            commands::draft_dir_default,
+            commands::draft_load,
+            commands::draft_save,
             commands::fs_home,
             commands::fs_desktop,
+            commands::fs_clear_local_denial,
+            commands::fs_exists,
             commands::fs_list,
             commands::fs_read,
+            commands::fs_validate_upload,
             commands::fs_write,
             commands::fs_rename,
             commands::fs_remove,
             commands::fs_create,
+            commands::quit_app,
+            commands::clipboard_read_text,
             commands::secret_set,
             commands::secret_remove,
             commands::secret_has,
@@ -94,6 +139,9 @@ pub fn run() {
                 .min_inner_size(960.0, 640.0)
                 .decorations(false)
                 .initialization_script(DRAG_REGION_SCRIPT)
+                .on_navigation(navigation_allowed)
+                .on_permission_request(|_, _| PermissionResponse::Deny)
+                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .build()?;
 
             // ---- 系统托盘（右下角）----
@@ -151,4 +199,43 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_is_limited_to_the_bundled_app_and_loopback_dev_server() {
+        assert!(navigation_allowed(
+            &"tauri://localhost/index.html".parse().unwrap()
+        ));
+        assert!(navigation_allowed(
+            &"http://tauri.localhost/index.html".parse().unwrap()
+        ));
+        assert!(navigation_allowed(
+            &"https://tauri.localhost/index.html".parse().unwrap()
+        ));
+        assert!(navigation_allowed(&"about:blank".parse().unwrap()));
+        assert!(!navigation_allowed(&"https://example.com".parse().unwrap()));
+        assert!(!navigation_allowed(
+            &"file:///C:/Windows/System32/calc.exe".parse().unwrap()
+        ));
+        assert!(!navigation_allowed(
+            &"data:text/html,<h1>untrusted</h1>".parse().unwrap()
+        ));
+        assert!(!navigation_allowed(
+            &"tauri://example.com/index.html".parse().unwrap()
+        ));
+        assert!(!navigation_allowed(
+            &"http://tauri.localhost:8080/index.html".parse().unwrap()
+        ));
+        assert!(!navigation_allowed(
+            &"http://user@tauri.localhost/index.html".parse().unwrap()
+        ));
+        assert_eq!(
+            navigation_allowed(&"http://127.0.0.1:1420".parse().unwrap()),
+            cfg!(debug_assertions)
+        );
+    }
 }

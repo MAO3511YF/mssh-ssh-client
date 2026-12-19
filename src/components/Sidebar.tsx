@@ -31,6 +31,7 @@ export function Sidebar({
   const folders = useAppStore((s) => s.folders);
   const commands = useAppStore((s) => s.commands);
   const openWorkspace = useAppStore((s) => s.openWorkspace);
+  const focusWorkspace = useAppStore((s) => s.focusWorkspace);
   const activeId = useAppStore((s) => s.activeId);
   const workspaces = useAppStore((s) => s.workspaces);
   const writeToWorkspace = useAppStore((s) => s.writeToWorkspace);
@@ -42,9 +43,6 @@ export function Sidebar({
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [menu, setMenu] = useState<Menu | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  // 记录上一次单击时该连接是否已经开着：双击时用它区分「首次打开」和「再开一个」，
-  // 否则双击会先被单击建出一个窗口，再被 dblclick 建出第二个。
-  const clickRef = useRef<{ id: string; wasOpen: boolean } | null>(null);
 
   const groups = useMemo<DirectoryGroup[]>(() => {
     const names = new Set<string>(folders);
@@ -138,8 +136,7 @@ export function Sidebar({
                   title="发送到当前工作区"
                   onClick={() => {
                     if (!activeId) { showToast("请先打开一个工作区", "error"); return; }
-                    writeToWorkspace(activeId, c.command);
-                    showToast(`已发送：${c.command}`, "success");
+                    if (writeToWorkspace(activeId, c.command)) showToast(`已发送：${c.command}`, "success");
                   }}
                 >
                   <span className="cmd-search-name">{c.name}</span>
@@ -192,15 +189,12 @@ export function Sidebar({
                     <div className="dir-row" key={s.id}>
                       <button
                         className={`session-item ${activeSessionId === s.id ? "active" : ""}`}
-                        title="单击打开，双击再开一个终端"
+                        title="单击聚焦已有终端，双击打开终端"
                         onClick={() => {
-                          clickRef.current = { id: s.id, wasOpen: workspaces.some((w) => w.session.id === s.id) };
-                          openWorkspace(s);
+                          const existing = workspaces.find((w) => w.session.id === s.id);
+                          if (existing) focusWorkspace(existing.runtimeId);
                         }}
-                        onDoubleClick={() => {
-                          const prev = clickRef.current;
-                          if (prev && prev.id === s.id && prev.wasOpen) openWorkspace(s, { newSession: true });
-                        }}
+                        onDoubleClick={() => openWorkspace(s)}
                         onContextMenu={(e) => openSessionMenu(s.id, e)}
                       >
                         <span className="session-color" style={{ background: s.color ?? "var(--accent)" }} />

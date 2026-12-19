@@ -10,6 +10,7 @@ dist/
 
 # ---------- Rust / Tauri 编译产物 ----------
 src-tauri/target/
+mssh-gpui/target/
 src-tauri/gen/schemas/
 src-tauri/wix311/
 *.rlib

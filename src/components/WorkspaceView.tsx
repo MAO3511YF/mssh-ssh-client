@@ -50,7 +50,8 @@ export function WorkspaceView() {
     if (drag.fromPane === i) useAppStore.getState().reorderTab(drag.runtimeId, i, to);
     else {
       useAppStore.getState().moveTabToPane(drag.runtimeId, i);
-      useAppStore.getState().reorderTab(drag.runtimeId, i, to);
+      const destination = useAppStore.getState().panes.findIndex((pane) => pane.tabs.includes(drag.runtimeId));
+      if (destination >= 0) useAppStore.getState().reorderTab(drag.runtimeId, destination, to);
     }
     clear();
   };

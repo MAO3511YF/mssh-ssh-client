@@ -49,7 +49,11 @@ pub struct SecretBinding {
 
 impl SecretBinding {
     fn unbound() -> Self {
-        Self { host: String::new(), port: 0, username: String::new() }
+        Self {
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+        }
     }
     /// 旧格式（只有密文、没有绑定）返回 false。
     pub fn is_bound(&self) -> bool {
@@ -95,7 +99,10 @@ fn load_from_disk() -> HashMap<String, StoredSecret> {
             let stored = match entry {
                 DiskEntry::Bound(s) => s,
                 // 旧格式无主机绑定：读出来但标记为未绑定，连接时要求重新输入密码。
-                DiskEntry::Legacy(cipher) => StoredSecret { cipher, binding: SecretBinding::unbound() },
+                DiskEntry::Legacy(cipher) => StoredSecret {
+                    cipher,
+                    binding: SecretBinding::unbound(),
+                },
             };
             (id, stored)
         })
@@ -116,11 +123,15 @@ fn flush(map: &HashMap<String, StoredSecret>) -> Result<()> {
 }
 
 fn lock_store() -> Result<std::sync::MutexGuard<'static, HashMap<String, StoredSecret>>> {
-    STORE.lock().map_err(|_| anyhow!("凭据库已损坏，请删除 secrets.dat 后重试"))
+    STORE
+        .lock()
+        .map_err(|_| anyhow!("凭据库已损坏，请删除 secrets.dat 后重试"))
 }
 
 #[cfg(windows)]
-fn ensure_encryption_available() -> Result<()> { Ok(()) }
+fn ensure_encryption_available() -> Result<()> {
+    Ok(())
+}
 
 #[cfg(not(windows))]
 fn ensure_encryption_available() -> Result<()> {
@@ -135,6 +146,12 @@ pub fn set(id: &str, password: &str, binding: SecretBinding) -> Result<()> {
     if id.trim().is_empty() {
         bail!("连接 id 为空，无法保存密码");
     }
+    if id.len() > 256 {
+        bail!("连接 id 过长");
+    }
+    if password.len() > 16 * 1024 {
+        bail!("密码长度超过上限");
+    }
     if !binding.is_bound() {
         bail!("连接主机为空，无法保存带主机绑定的密码");
     }
@@ -142,9 +159,15 @@ pub fn set(id: &str, password: &str, binding: SecretBinding) -> Result<()> {
     ensure_encryption_available()?;
     let enc = protect(password.as_bytes())?;
     let mut map = lock_store()?;
+    if map.len() >= 1000 && !map.contains_key(id) {
+        bail!("凭据数量已达上限");
+    }
     map.insert(
         id.to_string(),
-        StoredSecret { cipher: B64.encode(enc), binding },
+        StoredSecret {
+            cipher: B64.encode(enc),
+            binding,
+        },
     );
     flush(&map)
 }
@@ -189,21 +212,19 @@ pub fn has(id: &str) -> bool {
 #[cfg(windows)]
 fn protect(data: &[u8]) -> Result<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CryptProtectData,
-    };
+    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptProtectData};
 
     // CRYPTPROTECT_UI_FORBIDDEN：禁止弹任何 UI（后台线程没有窗口，弹窗会失败）
     const UI_FORBIDDEN: u32 = 0x1;
 
     unsafe {
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
         let mut output = CRYPT_INTEGER_BLOB::default();
         let ok = CryptProtectData(
-            &mut input,
+            &input,
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null(),
@@ -223,21 +244,19 @@ fn protect(data: &[u8]) -> Result<Vec<u8>> {
 #[cfg(windows)]
 fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CryptUnprotectData,
-    };
+    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData};
 
     const UI_FORBIDDEN: u32 = 0x1;
 
     unsafe {
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
         let mut output = CRYPT_INTEGER_BLOB::default();
         let mut descr: *mut u16 = std::ptr::null_mut();
         let ok = CryptUnprotectData(
-            &mut input,
+            &input,
             &mut descr,
             std::ptr::null(),
             std::ptr::null(),
@@ -311,7 +330,10 @@ mod tests {
     fn legacy_string_entry_loads_as_unbound() {
         let raw = r#"{"old-connect":"YmFzZTY0"}"#;
         let disk: HashMap<String, DiskEntry> = serde_json::from_str(raw).unwrap();
-        assert!(matches!(disk.get("old-connect"), Some(DiskEntry::Legacy(_))));
+        assert!(matches!(
+            disk.get("old-connect"),
+            Some(DiskEntry::Legacy(_))
+        ));
         let bound = SecretBinding {
             host: "h".into(),
             port: 22,

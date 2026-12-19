@@ -9,6 +9,8 @@ use zeroize::Zeroizing;
 #[serde(rename_all = "camelCase")]
 pub struct SessionConfig {
     pub id: String,
+    #[serde(default)]
+    pub client_generation: u64,
     #[serde(rename = "type")]
     pub kind: String,
     pub name: String,
@@ -46,6 +48,7 @@ pub struct SessionConfig {
 #[serde(rename_all = "camelCase")]
 pub struct DataPayload {
     pub session_id: String,
+    pub generation: u64,
     pub data: String,
 }
 
@@ -54,6 +57,7 @@ pub struct DataPayload {
 #[serde(rename_all = "camelCase")]
 pub struct StatusPayload {
     pub session_id: String,
+    pub generation: u64,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -64,6 +68,7 @@ pub struct StatusPayload {
 #[serde(rename_all = "camelCase")]
 pub struct ClosedPayload {
     pub session_id: String,
+    pub generation: u64,
 }
 
 // ===== SFTP 文件传输 =====
@@ -85,6 +90,16 @@ pub struct RemoteFileEntry {
     /// 文件内容（仅 read 时填充）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+}
+
+/// 编辑器本地草稿（对应前端 types.ts:EditorFile）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftFile {
+    pub id: String,
+    pub name: String,
+    pub language: String,
+    pub content: String,
 }
 
 /// sftp_read 的返回值：base64 编码内容，避免二进制/UTF-8 在 JSON 中损坏
@@ -198,7 +213,13 @@ mod tests {
         };
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["type"], "dir", "必须有 type 字段，JSON={json}");
-        assert!(json.get("kind").is_none(), "不应出现 kind 字段，JSON={json}");
-        assert!(json.get("content").is_none(), "content 为 None 时应省略，JSON={json}");
+        assert!(
+            json.get("kind").is_none(),
+            "不应出现 kind 字段，JSON={json}"
+        );
+        assert!(
+            json.get("content").is_none(),
+            "content 为 None 时应省略，JSON={json}"
+        );
     }
 }

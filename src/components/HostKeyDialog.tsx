@@ -1,4 +1,5 @@
 import { AlertTriangle, ShieldAlert, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../store";
 import { useModal } from "../useModal";
 
@@ -17,17 +18,34 @@ export function HostKeyDialog() {
   const queued = useAppStore((s) => s.hostKeyQueue.length);
   const confirm = useAppStore((s) => s.confirmHostKey);
   const dismiss = useAppStore((s) => s.dismissHostKey);
-  const ref = useModal<HTMLDivElement>(dismiss);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+  useEffect(() => () => { if (timerRef.current !== null) window.clearTimeout(timerRef.current); }, []);
+
+  const act = (action: (id: string) => void) => {
+    if (!prompt || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    action(prompt.id);
+    timerRef.current = window.setTimeout(() => {
+      busyRef.current = false;
+      setBusy(false);
+    }, 600);
+  };
+  const cancel = () => act(dismiss);
+  const accept = () => act(confirm);
+  const ref = useModal<HTMLDivElement>(cancel);
   if (!prompt) return null;
 
   const changed = prompt.kind === "changed";
 
   return (
-    <div className="modal-overlay" onPointerDown={(e) => { if (e.target === e.currentTarget) dismiss(); }}>
-      <div className="modal small" role="dialog" aria-modal="true" ref={ref}>
+    <div className="modal-overlay" onPointerDown={(e) => { if (!busy && e.target === e.currentTarget) cancel(); }}>
+      <div className="modal small" role="dialog" aria-modal="true" aria-busy={busy} ref={ref}>
         <div className="modal-head">
           <div><h2>{changed ? "主机指纹已变化" : "首次连接：确认主机指纹"}</h2></div>
-          <button className="icon-btn" aria-label="关闭" onClick={dismiss}><X size={18} /></button>
+          <button className="icon-btn" aria-label="关闭" onClick={cancel} disabled={busy}><X size={18} /></button>
         </div>
         <div className="modal-body">
           {changed ? (
@@ -66,13 +84,13 @@ export function HostKeyDialog() {
         </div>
         <div className="modal-foot">
           <span className="spacer" />
-          <button className="btn secondary" onClick={dismiss}>{changed ? "取消（不连接）" : "取消"}</button>
+          <button className="btn secondary" onClick={cancel} disabled={busy}>{changed ? "取消（不连接）" : "取消"}</button>
           {changed ? (
-            <button className="btn danger-solid" onClick={confirm}>
+            <button className="btn danger-solid" onClick={accept} disabled={busy}>
               <AlertTriangle size={15} /> 我确认替换指纹并连接
             </button>
           ) : (
-            <button className="btn primary" onClick={confirm}>
+            <button className="btn primary" onClick={accept} disabled={busy}>
               <ShieldAlert size={15} /> 信任并连接
             </button>
           )}

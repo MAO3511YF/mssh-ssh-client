@@ -1,10 +1,16 @@
 import type {
-  Driver, FileContent, MonitorSnapshot, RemoteFileEntry, SessionConfig, SshEventHandlers,
+  Driver, EditorFile, FileContent, MonitorSnapshot, RemoteFileEntry, SessionConfig, SshEventHandlers,
 } from "../types";
 
 const FILES: Record<string, string[]> = {
+  "/": ["home/", "var/"],
+  "/home": ["deploy/"],
   "/home/deploy": ["app/", "logs/", "README.md 1.2K", "docker-compose.yml 890B", "package.json 2.1K", "config.yaml 456B"],
+  "/home/deploy/app": [],
+  "/home/deploy/logs": [],
+  "/var": ["log/"],
   "/var/log": ["syslog 12M", "nginx/ ", "auth.log 340K", "dmesg 88K"],
+  "/var/log/nginx": [],
 };
 
 /** 浏览器本地 Mock 驱动，让前端在没有 Tauri 后端时也能演示。 */
@@ -12,12 +18,19 @@ export class MockDriver implements Driver {
   readonly kind = "mock" as const;
   private handlers = new Map<string, SshEventHandlers>();
   private cwd = new Map<string, string>();
+  private previousCwd = new Map<string, string>();
+  private lineBuf = new Map<string, string>();
+  private localFiles = new Map<string, string>();
+  private remoteFiles = new Map<string, string>();
 
   async connect(config: SessionConfig, handlers: SshEventHandlers) {
     this.handlers.set(config.id, handlers);
     this.cwd.set(config.id, "/home/deploy");
+    this.previousCwd.delete(config.id);
+    this.lineBuf.set(config.id, "");
     handlers.onStatus(config.id, "connecting");
     await new Promise((r) => setTimeout(r, 420));
+    if (this.handlers.get(config.id) !== handlers) return;
     handlers.onStatus(config.id, "connected");
     // 预览模式固定打印一条欢迎信息：真实 SSH 的提示符来自服务器，客户端不该伪造
     {
@@ -27,6 +40,7 @@ export class MockDriver implements Driver {
         "",
       ].join("\r\n");
       handlers.onData(config.id, banner);
+      handlers.onData(config.id, `\x1b]7;file://mock/home/deploy\x07deploy@mssh:/home/deploy$ `);
     }
   }
 
@@ -38,24 +52,46 @@ export class MockDriver implements Driver {
   write(sessionId: string, data: string) {
     const h = this.handlers.get(sessionId);
     if (!h) return;
-    // 逐字符回显并检测回车执行
+    let lastWasCr = false;
     for (const ch of data) {
       if (ch === "\r" || ch === "\n") {
+        if (ch === "\n" && lastWasCr) { lastWasCr = false; continue; }
         h.onData(sessionId, "\r\n");
+        const line = this.lineBuf.get(sessionId) ?? "";
+        this.lineBuf.set(sessionId, "");
+        this.execute(sessionId, line);
+        lastWasCr = ch === "\r";
         continue;
       }
+      lastWasCr = false;
+      this.lineBuf.set(sessionId, (this.lineBuf.get(sessionId) ?? "") + ch);
       h.onData(sessionId, ch);
     }
-    // 简化：把整段当作一行命令，在末尾回车时执行
-    if (data.includes("\r")) {
-      const cmd = data.replace(/\r/g, "").trim();
-      if (cmd) this.execute(sessionId, cmd);
+  }
+
+  private resolvePath(sessionId: string, path: string): string {
+    const cwd = this.cwd.get(sessionId) ?? "/home/deploy";
+    let raw = path.trim() || "/home/deploy";
+    if (raw === "~") raw = "/home/deploy";
+    else if (raw.startsWith("~/")) raw = `/home/deploy/${raw.slice(2)}`;
+    const absolute = raw.startsWith("/") ? raw : `${cwd.replace(/\/+$/, "")}/${raw}`;
+    const parts: string[] = [];
+    for (const part of absolute.split("/")) {
+      if (!part || part === ".") continue;
+      if (part === "..") parts.pop();
+      else parts.push(part);
     }
+    return `/${parts.join("/")}`;
   }
 
   private execute(sessionId: string, line: string) {
     const h = this.handlers.get(sessionId);
     if (!h) return;
+    if (!line.trim()) {
+      const cwd = this.cwd.get(sessionId) ?? "/home/deploy";
+      h.onData(sessionId, `deploy@mssh:${cwd}$ `);
+      return;
+    }
     const [cmd, ...args] = line.split(/\s+/);
     let out = "";
     switch (cmd.toLowerCase()) {
@@ -76,14 +112,29 @@ export class MockDriver implements Driver {
         out = this.cwd.get(sessionId) ?? "/";
         break;
       case "ls": {
-        const p = args[0] ?? this.cwd.get(sessionId) ?? "/home/deploy";
+        const p = this.resolvePath(sessionId, args[0] ?? ".");
         out = FILES[p]?.join("\r\n") ?? `ls: 无法访问 '${p}': 无此文件或目录`;
         break;
       }
       case "cd": {
-        const p = args[0] ?? "/";
+        let target = args.join(" ").trim();
+        if ((target.startsWith('"') && target.endsWith('"')) || (target.startsWith("'") && target.endsWith("'"))) {
+          target = target.slice(1, -1);
+        }
+        if (target === "-") {
+          const previous = this.previousCwd.get(sessionId);
+          if (!previous) { out = "cd: OLDPWD 未设置"; break; }
+          this.previousCwd.set(sessionId, this.cwd.get(sessionId) ?? "/home/deploy");
+          this.cwd.set(sessionId, previous);
+          break;
+        }
+        const p = this.resolvePath(sessionId, target || "~");
+        if (FILES[p] === undefined) {
+          out = `cd: ${target || "~"}: 无此文件或目录`;
+          break;
+        }
+        this.previousCwd.set(sessionId, this.cwd.get(sessionId) ?? "/home/deploy");
         this.cwd.set(sessionId, p);
-        out = "";
         break;
       }
       case "echo":
@@ -105,7 +156,9 @@ export class MockDriver implements Driver {
         out = `${cmd}: command not found`;
     }
     if (out) h.onData(sessionId, out + "\r\n");
-    h.onData(sessionId, "deploy@mssh:~$ ");
+    const cwd = this.cwd.get(sessionId) ?? "/home/deploy";
+    h.onData(sessionId, `\x1b]7;file://mock${cwd}\x07`);
+    h.onData(sessionId, `deploy@mssh:${cwd}$ `);
   }
 
   resize() {
@@ -116,18 +169,23 @@ export class MockDriver implements Driver {
     const h = this.handlers.get(sessionId);
     h?.onStatus(sessionId, "closed");
     this.handlers.delete(sessionId);
+    this.cwd.delete(sessionId);
+    this.previousCwd.delete(sessionId);
+    this.lineBuf.delete(sessionId);
   }
 
   // ===== SFTP：浏览器演示用本地假数据 =====
-  async sftpCanonicalize(_sessionId: string, path: string): Promise<string> {
-    // 演示数据：把 ~ 展开成 /home/deploy，其余路径原样回传
-    if (!path || path === ".") return "/home/deploy";
-    return path.startsWith("~") ? "/home/deploy" + path.slice(1) : path;
+  async sftpCanonicalize(sessionId: string, path: string): Promise<string> {
+    const real = this.resolvePath(sessionId, path || "~");
+    if (FILES[real] === undefined && !this.remoteFiles.has(real)) throw new Error(`路径不存在: ${real}`);
+    return real;
   }
-  async sftpList(_sessionId: string, path: string): Promise<RemoteFileEntry[]> {
-    const names = FILES[path] ?? FILES["/home/deploy"] ?? [];
+  async sftpList(sessionId: string, path: string): Promise<RemoteFileEntry[]> {
+    const real = this.resolvePath(sessionId, path || "~");
+    const names = FILES[real];
+    if (!names) throw new Error(`路径不存在: ${real}`);
     return names.map((raw) => {
-      const isDir = raw.endsWith("/");
+      const isDir = raw.trim().endsWith("/");
       const parts = raw.trim().split(/\s+/);
       const name = isDir ? raw.trim().replace(/\/$/, "") : parts[0];
       return {
@@ -135,43 +193,80 @@ export class MockDriver implements Driver {
         size: isDir || parts.length < 2 ? "—" : parts.slice(1).join(" "),
         modified: new Date().toLocaleString("zh-CN", { hour12: false }),
         type: isDir ? "dir" : "file",
-        path: `${path === "/" ? "" : path}/${name}`,
+        path: `${real === "/" ? "" : real}/${name}`,
       } as RemoteFileEntry;
     });
   }
-  async sftpRead(_sessionId: string, path: string): Promise<FileContent> {
-    const content = `# ${path}\n\n浏览器演示模式：这是本地模拟内容。\n安装桌面端后将读取真实远程文件。`;
+  async sftpRead(sessionId: string, path: string): Promise<FileContent> {
+    const canonicalPath = this.resolvePath(sessionId, path || "~");
+    const stored = this.remoteFiles.get(canonicalPath);
+    const content = stored
+      ? { contentBase64: stored, size: atob(stored).length }
+      : {
+          contentBase64: btoa(unescape(encodeURIComponent(`# ${canonicalPath}\n\n浏览器演示模式：这是本地模拟内容。\n安装桌面端后将读取真实远程文件。`))),
+          size: 0,
+        };
     return {
-      path,
-      contentBase64: btoa(unescape(encodeURIComponent(content))),
+      path: canonicalPath,
+      contentBase64: content.contentBase64,
       isText: true,
-      size: content.length,
+      size: stored ? content.size : atob(content.contentBase64).length,
     };
   }
-  async sftpWrite(): Promise<number> {
-    return 0;
+  async sftpReadTransfer(_sessionId: string, path: string): Promise<FileContent> {
+    return this.sftpRead(_sessionId, path);
+  }
+  async sftpWrite(sessionId: string, path: string, data: string): Promise<number> {
+    const real = this.resolvePath(sessionId, path);
+    this.remoteFiles.set(real, data);
+    return atob(data).length;
+  }
+  async sftpWriteNew(sessionId: string, path: string, data: string): Promise<number> {
+    const real = this.resolvePath(sessionId, path);
+    if (FILES[real] !== undefined || this.remoteFiles.has(real)) throw new Error("远端文件已存在，默认上传拒绝覆盖");
+    this.remoteFiles.set(real, data);
+    return atob(data).length;
   }
   async sftpRename(): Promise<void> { /* noop */ }
   async sftpRemove(): Promise<void> { /* noop */ }
   async sftpCreate(): Promise<void> { /* noop */ }
 
   // ===== 本地文件系统：浏览器演示用假数据 =====
-  async fsHome(): Promise<string> { return "~/Downloads"; }
-  async fsDesktop(): Promise<string> { return "~/Desktop"; }
-  async fsList(_path: string): Promise<RemoteFileEntry[]> {
+  async fsHome(): Promise<string> { return "C:\\Users\\Demo"; }
+  async fsDesktop(): Promise<string> { return "C:\\Users\\Demo\\Desktop"; }
+  async fsClearLocalDenial(): Promise<void> { /* browser demo */ }
+  async fsExists(path: string): Promise<boolean> { return this.localFiles.has(path); }
+  async fsList(path: string): Promise<RemoteFileEntry[]> {
+    const prefix = path.endsWith("/") || path.endsWith("\\")
+      ? path
+      : `${path}${path.includes("\\") ? "\\" : "/"}`;
     return [
-      { name: "Documents", size: "—", modified: "—", type: "dir", path: "~/Downloads/Documents" },
-      { name: "deploy.sh", size: "1.2K", modified: "—", type: "file", path: "~/Downloads/deploy.sh" },
-      { name: "config.local.yaml", size: "456B", modified: "—", type: "file", path: "~/Downloads/config.local.yaml" },
+      { name: "Documents", size: "—", modified: "—", type: "dir", path: `${prefix}Documents` },
+      { name: "deploy.sh", size: "1.2K", modified: "—", type: "file", path: `${prefix}deploy.sh` },
+      { name: "config.local.yaml", size: "456B", modified: "—", type: "file", path: `${prefix}config.local.yaml` },
     ] as RemoteFileEntry[];
   }
   async fsRead(p: string): Promise<FileContent> {
     return { path: p, contentBase64: "", isText: true, size: 0 };
   }
-  async fsWrite(): Promise<number> { return 0; }
+  async fsValidateUpload(): Promise<void> { /* browser demo */ }
+  async fsWrite(path: string, data: string): Promise<number> {
+    this.localFiles.set(path, data);
+    return 0;
+  }
+  async fsWriteNew(path: string, data: string): Promise<number> {
+    if (this.localFiles.has(path)) throw new Error("目标文件已存在，拒绝覆盖");
+    this.localFiles.set(path, data);
+    return 0;
+  }
   async fsRename(): Promise<void> { /* noop */ }
   async fsRemove(): Promise<void> { /* noop */ }
   async fsCreate(): Promise<void> { /* noop */ }
+  private drafts: EditorFile[] = [];
+  async draftDirDefault(): Promise<string> { return "C:\\Users\\Demo\\AppData\\Roaming\\com.mssh.desktop\\drafts"; }
+  async draftLoad(): Promise<EditorFile[]> { return this.drafts; }
+  async draftSave(_dir: string, files: EditorFile[]): Promise<void> { this.drafts = files; }
+  async draftPickDir(): Promise<string | null> { return "C:\\Users\\Demo\\Documents\\MSSH-Drafts"; }
 
   // ===== 监控：复用本地随机生成器，保持浏览器演示 =====
   async collectMonitor(sessionId: string): Promise<MonitorSnapshot> {

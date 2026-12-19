@@ -78,21 +78,26 @@ export class Monitor {
     this.realtime = driver.kind === "tauri";
     // 立即给一份快照，避免面板首帧空白
     this.snapshotCache = this.realtime ? null : mockSnapshot(sessionId);
-    this.tick();
-    this.timer = window.setInterval(() => this.tick(), 1500);
+    // 没有面板订阅时不采集，避免隐藏监控也持续打开远程 exec 通道。
+    this.timer = window.setInterval(() => {
+      if (this.listeners.size > 0 && !document.hidden) void this.tick();
+    }, 1500);
   }
 
   private async tick() {
-    if (this.inFlight) return;
+    if (this.inFlight || this.listeners.size === 0 || document.hidden) return;
     this.inFlight = true;
+    const generation = driver.connectionGeneration?.(this.sessionId) ?? 0;
     try {
       const snap: MonitorSnapshot | null = this.realtime
-        ? await driver.collectMonitor(this.sessionId)
+        ? await driver.collectMonitor(this.sessionId, generation)
         : mockSnapshot(this.sessionId);
+      if ((driver.connectionGeneration?.(this.sessionId) ?? 0) !== generation) return;
       this.snapshotCache = snap;
       this.listeners.forEach((fn) => fn(snap));
     } catch {
       // 原生驱动采集失败时绝不回退到模拟数据，立即清空快照让面板显示连接失败
+      if ((driver.connectionGeneration?.(this.sessionId) ?? 0) !== generation) return;
       if (this.realtime && this.snapshotCache) {
         this.snapshotCache = null;
         this.listeners.forEach((fn) => fn(null));
@@ -105,6 +110,7 @@ export class Monitor {
   subscribe(fn: (s: MonitorSnapshot | null) => void) {
     this.listeners.add(fn);
     if (this.snapshotCache) fn(this.snapshotCache);
+    else if (this.realtime) void this.tick();
     return () => { this.listeners.delete(fn); };
   }
 

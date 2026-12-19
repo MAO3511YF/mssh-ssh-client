@@ -51,8 +51,7 @@ export function CommandRepositoryContent({ onClose }: Props) {
 
   const send = (c: SavedCommand) => {
     if (!activeId) { showToast("请先打开一个工作区", "error"); return; }
-    writeToWorkspace(activeId, c.command);
-    showToast(`已发送：${c.command}`, "success");
+    if (writeToWorkspace(activeId, c.command)) showToast(`已发送：${c.command}`, "success");
   };
 
   return (
