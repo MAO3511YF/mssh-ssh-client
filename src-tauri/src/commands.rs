@@ -17,10 +17,10 @@ use crate::ssh::EventSink;
 use crate::{fs_local, monitor, sftp, ssh};
 
 #[cfg(windows)]
-fn native_confirm(title: &str, message: &str) -> bool {
+fn native_confirm_owned(owner: *mut std::ffi::c_void, title: &str, message: &str) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IDOK, MB_ICONWARNING, MB_OKCANCEL, MessageBoxW,
+        IDOK, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
     };
     fn wide(value: &str) -> Vec<u16> {
         std::ffi::OsStr::new(value)
@@ -32,18 +32,41 @@ fn native_confirm(title: &str, message: &str) -> bool {
     let message = wide(message);
     let result = unsafe {
         MessageBoxW(
-            std::ptr::null_mut(),
+            owner,
             message.as_ptr(),
             title.as_ptr(),
-            MB_OKCANCEL | MB_ICONWARNING,
+            // 连接确认来自 Rust 后台线程：必须挂到主窗口并强制置顶/抢前台，
+            // 否则弹窗会落在主窗口后面，前台看着就是一直「连接中」。
+            MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
         )
     };
     result == IDOK
 }
 
+#[cfg(windows)]
+fn native_confirm(title: &str, message: &str) -> bool {
+    native_confirm_owned(std::ptr::null_mut(), title, message)
+}
+
+/// 主窗口句柄：作为原生弹窗的 owner，弹窗才会压在主窗口上方并阻止误操作。
+/// webview 还没创建或平台不支持时退回无 owner。
+#[cfg(windows)]
+fn app_owner_hwnd(app: &AppHandle) -> *mut std::ffi::c_void {
+    use tauri::Manager;
+    app.get_webview_window("main")
+        .and_then(|window| window.hwnd().ok())
+        .map(|hwnd| hwnd.0)
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[cfg(not(windows))]
 fn native_confirm(_title: &str, _message: &str) -> bool {
     false
+}
+
+#[cfg(not(windows))]
+fn app_owner_hwnd(_app: &AppHandle) -> *mut std::ffi::c_void {
+    std::ptr::null_mut()
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -395,21 +418,50 @@ impl EventSink for TauriSink {
     }
 
     fn confirm_host_key(&self, host: &str, port: u16, fingerprint: &str, changed: bool) -> bool {
-        let title = if changed {
-            "SSH 主机密钥已变化"
-        } else {
-            "首次连接 SSH 主机"
-        };
-        let message = if changed {
-            format!(
-                "{host}:{port} 的主机密钥与 known_hosts 记录不一致。\n新指纹：{fingerprint}\n\n这可能表示服务器重装，也可能是中间人攻击。仍要信任并继续吗？"
-            )
-        } else {
-            format!(
-                "首次连接 {host}:{port}。\n主机指纹：{fingerprint}\n\n请核对指纹后决定是否信任。"
-            )
-        };
-        native_confirm(title, &message)
+        confirm_host_key_dialog(&self.0, host, port, fingerprint, changed)
+    }
+}
+
+/// 主机指纹确认弹窗（正式连接与测试连接共用）。弹窗挂在主窗口上并强制置顶，
+/// 避免确认框落在主窗口后面让用户以为连接卡死。
+fn confirm_host_key_dialog(
+    app: &AppHandle,
+    host: &str,
+    port: u16,
+    fingerprint: &str,
+    changed: bool,
+) -> bool {
+    let title = if changed {
+        "SSH 主机密钥已变化"
+    } else {
+        "首次连接 SSH 主机"
+    };
+    let message = if changed {
+        format!(
+            "{host}:{port} 的主机密钥与 known_hosts 记录不一致。\n新指纹：{fingerprint}\n\n这可能表示服务器重装，也可能是中间人攻击。仍要信任并继续吗？"
+        )
+    } else {
+        format!(
+            "首次连接 {host}:{port}。\n主机指纹：{fingerprint}\n\n请核对指纹后决定是否信任。"
+        )
+    };
+    native_confirm_owned(app_owner_hwnd(app), title, &message)
+}
+
+/// 测试连接专用：事件静默，但主机指纹确认走与正式连接相同的原生弹窗，
+/// 避免首次测试新主机时只能得到「当前流程不显示确认对话框」而无从下手。
+struct TestSink(AppHandle);
+
+impl EventSink for TestSink {
+    fn status(&self, _session_id: &str, _generation: u64, _status: &str, _message: Option<String>) {
+    }
+    fn data(&self, _session_id: &str, _generation: u64, _data: &str) {}
+    fn closed(&self, _session_id: &str, _generation: u64) {}
+    fn host_key_prompt_available(&self) -> bool {
+        true
+    }
+    fn confirm_host_key(&self, host: &str, port: u16, fingerprint: &str, changed: bool) -> bool {
+        confirm_host_key_dialog(&self.0, host, port, fingerprint, changed)
     }
 }
 
@@ -485,13 +537,14 @@ pub async fn ssh_connect(app: AppHandle, mut config: SessionConfig) -> Result<()
 
 /// 测试连接：真实建连 + 认证后立即断开，返回可读结果（不写入会话表）。
 #[tauri::command]
-pub async fn ssh_test(mut config: SessionConfig) -> Result<String, String> {
+pub async fn ssh_test(app: AppHandle, mut config: SessionConfig) -> Result<String, String> {
     // 测试的是表单当前值；密码为空时同样支持从凭据库取回（带绑定校验）
     fill_stored_password(&mut config)?;
     if let Some(path) = ensure_credential_approval(&config)? {
         config.private_key_path = Some(path);
     }
-    ssh::test_connection(&config)
+    let sink: Arc<dyn EventSink> = Arc::new(TestSink(app));
+    ssh::test_connection(sink, &config)
         .await
         .map_err(|e| format!("{e:#}"))
 }

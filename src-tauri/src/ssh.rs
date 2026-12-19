@@ -1069,8 +1069,7 @@ impl EventSink for QuietSink {
 /// 真实测试连接：完成 TCP + SSH 握手 + 主机密钥校验 + 认证后立即断开。
 /// 不写入会话表、不占用终端通道，因此不会影响正常连接。
 /// 成功返回可读提示（含端口/认证方式），失败返回具体原因。
-pub async fn test_connection(config: &SessionConfig) -> Result<String> {
-    let sink: Sink = Arc::new(QuietSink);
+pub async fn test_connection(sink: Arc<dyn EventSink>, config: &SessionConfig) -> Result<String> {
     let (_, connect_cancelled) = watch::channel(false);
     let closed = Arc::new(AtomicBool::new(false));
     let routing = RoutingState::default();
