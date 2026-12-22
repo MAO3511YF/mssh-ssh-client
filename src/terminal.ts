@@ -22,6 +22,8 @@ export function createTerminal(container: HTMLElement, sessionId: string): Termi
     letterSpacing: 0.3,
     cursorBlink: true,
     cursorStyle: "bar",
+    // xterm 默认在失焦时把光标画成空心方框；改成竖杠，失焦时不闪烁，聚焦后沿用 cursorBlink 闪烁
+    cursorInactiveStyle: "bar",
     scrollback: prefs.terminalScrollback,
     theme: buildTerminalTheme(),
   });
