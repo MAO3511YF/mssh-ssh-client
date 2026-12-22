@@ -2,6 +2,7 @@ pub mod commands;
 pub mod fs_local;
 pub mod model;
 pub mod monitor;
+pub mod process_watch;
 pub mod secrets;
 pub mod sftp;
 pub mod ssh;
@@ -96,6 +97,8 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         // 原生文件夹选择器：仅开放 open（选择目录）权限
         .plugin(tauri_plugin_dialog::init())
+        // 系统通知：进程监控结束时由 Rust 直接发 toast，无需前端权限弹窗
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             commands::ssh_connect,
             commands::ssh_test,
@@ -113,6 +116,9 @@ pub fn run() {
             commands::sftp_remove,
             commands::sftp_create,
             commands::monitor_collect,
+            commands::process_watch_add,
+            commands::process_watch_remove,
+            commands::process_watch_list,
             commands::draft_dir_default,
             commands::draft_load,
             commands::draft_save,

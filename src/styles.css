@@ -581,6 +581,22 @@ input::placeholder, textarea::placeholder { color: var(--muted); }
 .proc-table td:nth-child(3), .proc-table td:nth-child(4) { width: 42px; }
 .proc-table td:last-child { max-width: 92px; color: var(--muted); }
 
+/* 进程结束监控 */
+.pw-add-row { display: flex; align-items: center; gap: 6px; }
+.pw-input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; font-size: var(--text-xs); }
+.pw-input.pw-pid { flex: 0 0 82px; font-family: var(--font-mono); }
+.pw-add { flex: none; height: 28px; }
+.pw-error { color: var(--danger); font-size: 10px; }
+.pw-empty { font-size: 10px; color: var(--muted); line-height: 1.5; }
+.pw-table td:nth-child(1) { width: 54px; font-family: var(--font-mono); }
+.pw-table td:nth-child(3) { width: 52px; }
+.pw-table td:last-child { width: 24px; text-align: right; }
+.pw-state { font-size: 9px; padding: 1px 4px; border-radius: var(--r-sm); background: var(--line-soft); color: var(--muted); }
+.pw-state.watching { background: var(--accent-soft); color: var(--accent); }
+.pw-state.finished { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.pw-remove { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border: none; background: transparent; color: var(--muted); border-radius: var(--r-sm); cursor: pointer; }
+.pw-remove:hover { background: var(--line-soft); color: var(--danger); }
+
 /* ============ 全局命令栏 ============ */
 .global-bar {
   height: 52px; flex: none; display: flex; align-items: center; gap: 10px;

@@ -250,6 +250,8 @@ fn mark_closed(sink: &Sink, session_id: &str, generation: u64, closed: &AtomicBo
     });
     // 会话结束就丢掉它的监控历史，否则每次重连都会留一条永不释放的记录
     crate::monitor::forget(session_id);
+    // 进程监控任务也一起停掉，避免旧代次的轮询在新连接上误报
+    crate::process_watch::cancel_generation(session_id, generation);
     sink.closed(session_id, generation);
     sink.status(session_id, generation, "closed", None);
 }
@@ -1434,6 +1436,7 @@ pub async fn disconnect_generation(
     };
     let _ = tokio::join!(close, disconnect);
     crate::monitor::forget(session_id);
+    crate::process_watch::cancel_generation(session_id, generation);
     sink.closed(session_id, generation);
     sink.status(session_id, generation, "closed", None);
     Ok(())
