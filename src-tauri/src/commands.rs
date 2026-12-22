@@ -1029,12 +1029,8 @@ pub fn quit_app(app: AppHandle) {
 
 #[tauri::command]
 pub async fn clipboard_read_text(app: AppHandle) -> Result<String, String> {
-    if !native_confirm(
-        "剪贴板读取授权",
-        "允许 MSSH 本次读取系统剪贴板文本用于粘贴吗？",
-    ) {
-        return Err("用户取消本次剪贴板读取".into());
-    }
+    // 粘贴属于用户主动触发的操作，直接读取系统剪贴板即可；弹确认框只会打断输入。
+    // 这里读到的文本不会自动发往远端，仍需用户在终端里确认提交命令。
     use tauri_plugin_clipboard_manager::ClipboardExt;
     app.clipboard().read_text().map_err(|e| e.to_string())
 }

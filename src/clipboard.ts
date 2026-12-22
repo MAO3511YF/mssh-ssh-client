@@ -1,8 +1,8 @@
 /**
  * 剪贴板统一封装。
  *
- * Tauri 环境读取经后端授权，写入走官方 clipboard-manager 插件；
- * 不会触发 WebView2 的「tauri.localhost 想要查看剪贴板」权限弹窗；
+ * Tauri 环境读写都走官方 clipboard-manager 插件；
+ * 不会触发 WebView2 的「tauri.localhost 想要查看剪贴板」权限弹窗，也不需要额外确认；
  * 浏览器预览（mock 模式）回退到 navigator.clipboard。
  */
 import { invoke } from "@tauri-apps/api/core";
