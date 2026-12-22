@@ -417,6 +417,10 @@ input::placeholder, textarea::placeholder { color: var(--muted); }
 .wpanel-stage { display: flex; flex-direction: column; min-height: 0; padding: 0; position: relative; }
 .wpanel-term { flex: 1; min-height: 0; position: relative; background: var(--term-bg); border-radius: 0; overflow: hidden; }
 .terminal-host { position: absolute; inset: 6px 9px; }
+/* 终端隔行浅色条纹：极轻的半透明叠加，深色/浅色主题都能看出行与行的分界，不改动 ANSI 配色 */
+.terminal-host .xterm .xterm-rows > div:nth-child(even) { background: rgba(127, 127, 127, 0.065); }
+/* bar 光标收短到约一个字高，并在行内垂直居中（xterm 默认铺满整行） */
+.terminal-host .xterm .xterm-rows .xterm-cursor-bar { height: 1em; line-height: 1em; margin-top: 0.2em; }
 /* 文件面板与上方终端同宽贴边：不再内缩留白，左/右/下边缘与终端区域对齐 */
 .wpanel-files-panel { display: flex; min-height: 0; padding: 0; }
 /* 文件栏切换条：常亮的一行，背景与终端一致，占布局高度——既不遮终端文字，
