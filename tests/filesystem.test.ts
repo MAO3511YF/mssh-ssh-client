@@ -29,6 +29,14 @@ async function loadFunctions(file: string, names: string[], extraFile?: string) 
   return import(`data:text/javascript;base64,${Buffer.from(javascript).toString("base64")}`) as Promise<Record<string, (...args: any[]) => any>>;
 }
 
+test("local path normalizer strips Windows verbatim prefix", async () => {
+  const { normalizeLocalPath } = await loadFunctions("../src/components/FileTransferPanel.tsx", ["normalizeLocalPath"]);
+  assert.equal(normalizeLocalPath(String.raw`\\?\D:\Desktop\data_analysis\FDYY`), String.raw`D:\Desktop\data_analysis\FDYY`);
+  assert.equal(normalizeLocalPath(String.raw`\\?\UNC\server\share`), String.raw`\\server\share`);
+  assert.equal(normalizeLocalPath("D:/Desktop/a"), String.raw`D:\Desktop\a`);
+  assert.equal(normalizeLocalPath("c:"), "c:\\");
+});
+
 test("upload childName preserves exact basenames and rejects edge spaces", async () => {
   const { childName } = await loadFunctions("../src/components/FileTransferPanel.tsx", ["childName"]);
   assert.equal(childName("dir/a b.txt"), "a b.txt");

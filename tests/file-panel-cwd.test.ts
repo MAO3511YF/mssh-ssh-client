@@ -81,6 +81,7 @@ const iconsModule = `
 import React from "react";
 const Icon = () => null;
 export const ArrowLeft = Icon, ArrowRight = Icon, ArrowUpFromLine = Icon, ArrowDownToLine = Icon,
+  ChevronLeft = Icon, ChevronRight = Icon,
   Copy = Icon, Crosshair = Icon, File = Icon, FilePlus2 = Icon, Folder = Icon, FolderOpen = Icon,
   Pencil = Icon, RefreshCw = Icon, Trash2 = Icon, X = Icon;
 `;
@@ -90,7 +91,8 @@ const modalModule = `export const useModal = () => ({ current: null });`;
 const portalModule = `export const createPortal = (children) => children;`;
 
 async function loadPanel(runtimeFile: string) {
-  const outfile = path.resolve(`src-tauri/target/file-panel-cwd-${process.pid}.mjs`);
+  // 每个 runtimeFile 对应独立的 bundle 文件，避免同一进程内不同测试命中 ESM 模块缓存
+  const outfile = path.resolve(`src-tauri/target/${path.basename(runtimeFile, ".mjs")}-panel.mjs`);
   const result = await build({
     entryPoints: ["src/components/FileTransferPanel.tsx"],
     bundle: true,
@@ -425,6 +427,44 @@ test("cancelled upload read is retried only after clearing that exact binding", 
   } finally {
     if (renderer) await act(async () => renderer!.unmount());
     delete (globalThis as { __filePanelTest?: unknown }).__filePanelTest;
+    rmSync(outfile, { force: true });
+    rmSync(runtimeFile, { force: true });
+  }
+});
+
+test("file panel restores saved remote directory and supports back/forward history", async () => {
+  (globalThis as { window?: unknown }).window = { setTimeout, setInterval, clearInterval };
+  const storage = new Map<string, string>([["mssh.remoteCwd.VM-0-10-ubuntu", "/home/ubuntu/wenku"]]);
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  };
+  const runtimeFile = path.resolve(`src-tauri/target/runtime-cwd-history-${process.pid}.mjs`);
+  await bundleRuntime(runtimeFile);
+  const { panel, runtime, outfile } = await loadPanel(runtimeFile);
+  let renderer: TestRenderer.ReactTestRenderer | undefined;
+  try {
+    runtime!.configureRemoteCwd("session", { username: "ubuntu", host: "VM-0-10-ubuntu" });
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(panel.FileTransferPanel, {
+        host: "VM-0-10-ubuntu", protocol: "sftp", runtimeId: "session",
+      }));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    assert.equal(remotePath(renderer!), "/home/ubuntu/wenku", "应恢复上次所在远端目录");
+
+    const byTitle = (title: string) => renderer!.root.findAllByType("button").filter((n) => n.props.title === title);
+    await act(async () => { byTitle("返回上级")[1].props.onClick(); });
+    assert.equal(remotePath(renderer!), "/home/ubuntu");
+    assert.equal(byTitle("后退")[1].props.disabled, false);
+    await act(async () => { byTitle("后退")[1].props.onClick(); });
+    assert.equal(remotePath(renderer!), "/home/ubuntu/wenku");
+    assert.equal(byTitle("前进")[1].props.disabled, false);
+    await act(async () => { byTitle("前进")[1].props.onClick(); });
+    assert.equal(remotePath(renderer!), "/home/ubuntu");
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
     rmSync(outfile, { force: true });
     rmSync(runtimeFile, { force: true });
   }

@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type Dr
 import { createPortal } from "react-dom";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import {
-  ArrowLeft, ArrowRight, ArrowUpFromLine, ArrowDownToLine, Copy, Crosshair, File as FileIcon,
-  FilePlus2, Folder, FolderOpen, Pencil, RefreshCw, Trash2, X,
+  ArrowLeft, ArrowRight, ArrowUpFromLine, ArrowDownToLine, ChevronLeft, ChevronRight,
+  Copy, Crosshair, File as FileIcon, FilePlus2, Folder, FolderOpen, Pencil, RefreshCw, Trash2, X,
 } from "lucide-react";
 import { driver } from "../drivers";
 import { useAppStore } from "../store";
@@ -16,7 +16,24 @@ import type { RemoteFileEntry } from "../types";
 
 const LOCAL_CWD_KEY = "mssh.localCwd";
 const MAX_TRANSFER_BYTES = 64 * 1024 * 1024;
+const MAX_DIR_HISTORY = 50;
 let transferBusy = false;
+
+interface DirHistory {
+  past: string[];
+  future: string[];
+}
+
+function pushDirHistory(history: DirHistory, from: string, to: string): DirHistory {
+  if (!from || from === to) return history;
+  return { past: [...history.past, from].slice(-MAX_DIR_HISTORY), future: [] };
+}
+
+function remoteCwdStorageKey(runtimeId: string, host: string): string {
+  const session = useAppStore.getState().workspaces.find((w) => w.runtimeId === runtimeId)?.session;
+  const identity = session ? `${session.host}:${session.port}:${session.username}` : host;
+  return `mssh.remoteCwd.${identity.replace(/[^a-zA-Z0-9._:-]/g, "_")}`;
+}
 
 interface Props {
   host: string;
@@ -86,9 +103,13 @@ function isHomePath(path: string): boolean {
 }
 
 function normalizeLocalPath(path: string): string {
-  if (/^[a-zA-Z]:$/.test(path)) return `${path}\\`;
-  if (/^[a-zA-Z]:[\\/]/.test(path)) return path.replace(/\//g, "\\");
-  return path;
+  // 旧版本可能把 Windows 的 \\?\ 扩展路径前缀存进了 localStorage，这里一并清掉
+  let value = path;
+  if (value.startsWith("\\\\?\\UNC\\")) value = `\\\\${value.slice(8)}`;
+  else if (value.startsWith("\\\\?\\")) value = value.slice(4);
+  if (/^[a-zA-Z]:$/.test(value)) return `${value}\\`;
+  if (/^[a-zA-Z]:[\\/]/.test(value)) return value.replace(/\//g, "\\");
+  return value;
 }
 
 async function resolveLocalPath(path: string): Promise<string> {
@@ -271,6 +292,8 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
   // 地址栏可编辑草稿：两端都显示当前路径，用户可直接输入路径回车/点箭头跳转
   const [remotePathDraft, setRemotePathDraft] = useState<string>(() => sessionCwd.get(runtimeId) ?? "");
   const [localPathDraft, setLocalPathDraft] = useState<string>("");
+  const [localHistory, setLocalHistory] = useState<DirHistory>({ past: [], future: [] });
+  const [remoteHistory, setRemoteHistory] = useState<DirHistory>({ past: [], future: [] });
 
   const remoteCwdRef = useRef(remoteCwd);
   const shellCwdSeenRef = useRef(sessionCwd.has(runtimeId));
@@ -280,6 +303,10 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
   const remoteLoadSeq = useRef(0);
   const localLoadSeq = useRef(0);
   const localNavSeq = useRef(0);
+  const localHistoryRef = useRef(localHistory);
+  localHistoryRef.current = localHistory;
+  const remoteHistoryRef = useRef(remoteHistory);
+  remoteHistoryRef.current = remoteHistory;
   const deniedLocalPathsRef = useRef(new Set<string>());
   const localRetryRef = useRef<LocalRetry | null>(null);
   const [localRetryLabel, setLocalRetryLabel] = useState<string | null>(null);
@@ -385,10 +412,14 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
     catch (error) { showToast(`重试失败: ${String(error)}`, "error"); }
   }, [showToast]);
 
-  const showLocalDirectory = useCallback((path: string) => {
+  const showLocalDirectory = useCallback((path: string, record = true) => {
     // Invalidate both an in-flight navigation validation and an older listing.
     localNavSeq.current += 1;
     localLoadSeq.current += 1;
+    if (record) {
+      const previous = localCwdRef.current;
+      setLocalHistory((h) => pushDirHistory(h, previous, path));
+    }
     localCwdRef.current = path;
     setLocalCwd(path);
     setLocalPathDraft(path);
@@ -416,17 +447,23 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
     else setRemoteItems([]);
   }, [runtimeId]);
 
-  const showRemoteDirectory = useCallback((path: string) => {
+  const showRemoteDirectory = useCallback((path: string, record = true) => {
     if (!isAbsoluteRemotePath(path)) return;
     const changed = remoteCwdRef.current !== path;
     remoteNavSeq.current += 1;
     remoteLoadSeq.current += 1;
+    if (record) {
+      const previous = remoteCwdRef.current;
+      setRemoteHistory((h) => pushDirHistory(h, previous, path));
+    }
     remoteCwdRef.current = path;
     setRemoteCwd(path);
     setRemotePathDraft(path);
     setRemoteItems([]);
+    // 按连接记住最后所在目录：收起再展开 SFTP 面板、或重连后回到这里
+    try { localStorage.setItem(remoteCwdStorageKey(runtimeId, host), path); } catch { /* 忽略存储不可用 */ }
     if (!changed) void loadRemote(path);
-  }, [loadRemote]);
+  }, [loadRemote, runtimeId, host]);
 
   /** 文件面板自己的浏览跳转，与 shell cwd 分开；相对路径以面板当前目录为基准。 */
   const navigateRemote = useCallback(async (input: string) => {
@@ -470,10 +507,7 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
       const resolved = await resolveLocalPath(candidate);
       const list = await driver.fsList(resolved);
       if (seq !== localNavSeq.current) return;
-      localLoadSeq.current += 1;
-      localCwdRef.current = resolved;
-      setLocalCwd(resolved);
-      setLocalPathDraft(resolved);
+      showLocalDirectory(resolved);
       setLocalItems(list.map(toItem));
     } catch (e) {
       if (seq !== localNavSeq.current) return;
@@ -485,7 +519,7 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
       }
       setLocalPathDraft(localCwdRef.current);
     }
-  }, [showToast]);
+  }, [showLocalDirectory, showToast]);
 
   useEffect(() => {
     const saved = localStorage.getItem(LOCAL_CWD_KEY);
@@ -543,13 +577,22 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
       setRemotePathDraft("");
       setRemoteItems([]);
       let alive = true;
-      void ensureRemoteHome(runtimeId).then((home) => {
-        if (!alive || !home || seq !== remoteNavSeq.current || remoteCwdRef.current) return;
-        showRemoteDirectory(home);
-      });
+      let saved = "";
+      try { saved = localStorage.getItem(remoteCwdStorageKey(runtimeId, host)) ?? ""; } catch { /* 忽略存储不可用 */ }
+      void (async () => {
+        let target = "";
+        if (saved) {
+          try {
+            target = await driver.sftpCanonicalize(runtimeId, saved, currentSessionGeneration(runtimeId));
+          } catch { /* 目录已删除或不可访问，回退 home */ }
+        }
+        if (!target) target = (await ensureRemoteHome(runtimeId)) ?? "";
+        if (!alive || !target || seq !== remoteNavSeq.current || remoteCwdRef.current) return;
+        showRemoteDirectory(target, false);
+      })();
       return () => { alive = false; };
     }
-  }, [connected, runtimeId, showRemoteDirectory]);
+  }, [connected, runtimeId, host, showRemoteDirectory]);
 
   // 目录变化时同步两端地址栏草稿（双击进入、返回上级、cd 跟随都会更新）
   useEffect(() => { setRemotePathDraft(remoteCwd); }, [remoteCwd]);
@@ -621,6 +664,26 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
     if (p === current) return; // 已在根上，没有上级可去
     if (side === "local") showLocalDirectory(p);
     else showRemoteDirectory(p);
+  };
+
+  const goHistory = (side: "local" | "remote", direction: "back" | "forward") => {
+    const isLocal = side === "local";
+    const state = isLocal ? localHistoryRef.current : remoteHistoryRef.current;
+    const setter = isLocal ? setLocalHistory : setRemoteHistory;
+    const stack = direction === "back" ? state.past : state.future;
+    if (!stack.length) return;
+    const target = stack[stack.length - 1];
+    const current = cwdOf(side);
+    setter({
+      past: direction === "back"
+        ? state.past.slice(0, -1)
+        : [...state.past, current].filter(Boolean).slice(-MAX_DIR_HISTORY),
+      future: direction === "back"
+        ? (current ? [...state.future, current].slice(-MAX_DIR_HISTORY) : state.future)
+        : state.future.slice(0, -1),
+    });
+    if (isLocal) showLocalDirectory(target, false);
+    else showRemoteDirectory(target, false);
   };
 
   const onContextMenu = (e: MouseEvent, side: "local" | "remote", item: Item | null) => {
@@ -1003,6 +1066,7 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
     const draft = side === "local" ? localPathDraft : remotePathDraft;
     const setDraft = side === "local" ? setLocalPathDraft : setRemotePathDraft;
     const navigate = side === "local" ? navigateLocal : navigateRemote;
+    const history = side === "local" ? localHistory : remoteHistory;
     return (
       <div
         className={`tf-col ${dragOver === side ? "drop-active" : ""}`}
@@ -1012,6 +1076,8 @@ export function FileTransferPanel({ host, protocol, runtimeId }: Props) {
         onContextMenu={(e) => onContextMenu(e, side, null)}
       >
         <div className="tf-col-head">
+          <button className="tf-nav-up" title="后退" disabled={!history.past.length} onClick={() => goHistory(side, "back")}><ChevronLeft size={14} /></button>
+          <button className="tf-nav-up" title="前进" disabled={!history.future.length} onClick={() => goHistory(side, "forward")}><ChevronRight size={14} /></button>
           <button className="tf-nav-up" title="返回上级" onClick={() => goUp(side)}><ArrowLeft size={14} /></button>
           <div className="tf-path-edit" title="输入路径后按回车或点箭头跳转到该目录">
             <span className={`tf-path-tag ${side}`}>{label}</span>

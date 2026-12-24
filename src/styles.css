@@ -470,7 +470,8 @@ input::placeholder, textarea::placeholder { color: var(--muted); }
 .tf-busy { position: absolute; top: 0; left: 0; right: 0; height: 2px; z-index: 8; background: linear-gradient(90deg, transparent, var(--accent), transparent); background-size: 40% 100%; background-repeat: no-repeat; animation: tf-busy-slide 1.1s linear infinite; }
 @keyframes tf-busy-slide { from { background-position: -40% 0; } to { background-position: 140% 0; } }
 .tf-nav-up { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border: 1px solid transparent; border-radius: var(--r-sm); background: transparent; color: var(--text-2); transition: background .14s ease, color .14s ease; }
-.tf-nav-up:hover { background: var(--line-soft); color: var(--accent); }
+.tf-nav-up:hover:not(:disabled) { background: var(--line-soft); color: var(--accent); }
+.tf-nav-up:disabled { opacity: .38; cursor: default; }
 .tf-path-copy { display: flex; align-items: center; gap: 6px; min-width: 0; height: 26px; padding: 0 7px; border: 1px solid transparent; border-radius: var(--r-sm); background: transparent; color: var(--text-2); font-size: var(--text-xs); transition: background .14s ease, border-color .14s ease; }
 .tf-path-copy:hover { background: var(--line-soft); border-color: var(--line); }
 .tf-path-copy > svg { flex: none; color: var(--muted); opacity: .6; }

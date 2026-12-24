@@ -76,6 +76,10 @@ static CREDENTIAL_APPROVALS: LazyLock<Mutex<CredentialApprovals>> = LazyLock::ne
 static LOCAL_ACCESS_PROMPT_LOCK: Mutex<()> = Mutex::new(());
 static DENIED_LOCAL_ACCESS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+/// 用户已在文件面板成功浏览过的本地目录。其直接子文件的上传读取 / 下载写入
+/// 与点击文件选择器等价，不再逐文件弹原生授权框。重命名/删除仍保留确认。
+static BROWSED_LOCAL_DIRS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 fn save_credential_approvals(approvals: &CredentialApprovals) -> Result<(), String> {
     let path = dirs::config_dir()
@@ -215,7 +219,9 @@ fn normalized_local_path(path: &str, follow_final: bool) -> Result<PathBuf, Stri
 }
 
 fn local_grant_matches(path: &Path, granted: &str) -> bool {
-    path == Path::new(granted)
+    // 旧版授权记录可能带有 Windows 扩展路径前缀（\\?\），统一规范化后再比对，
+    // 老用户升级后不需要重新逐个授权。
+    friendly_local_path(path) == friendly_local_path(Path::new(granted))
 }
 
 fn local_approval_matches(entry: &str, operation: &str, path: &Path, identity: &str) -> bool {
@@ -245,11 +251,13 @@ struct LocalAccess {
 fn local_access_binding(operation: &str, path: &Path, identity: &str) -> String {
     format!(
         "local-root|{operation}|{identity}|{}",
-        path.to_string_lossy()
+        friendly_local_path(path)
     )
 }
 
-fn friendly_local_path(path: &Path) -> String {
+/// 对外展示/持久化/回传前端的本地路径一律去掉 `\\?\` 扩展前缀；
+/// 实际文件操作仍用规范化后的原始路径（长路径、符号链接判定保持原语义）。
+pub(crate) fn friendly_local_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     #[cfg(windows)]
     {
@@ -261,6 +269,42 @@ fn friendly_local_path(path: &Path) -> String {
         }
     }
     text.into_owned()
+}
+
+fn friendly_local_key(path: &Path) -> String {
+    let text = friendly_local_path(path);
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+fn canonical_friendly_key(path: &Path) -> String {
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    friendly_local_key(&real)
+}
+
+fn remember_browsed_dir(path: &Path) {
+    let key = canonical_friendly_key(path);
+    if let Ok(mut dirs) = BROWSED_LOCAL_DIRS.lock() {
+        if dirs.len() >= 512 && !dirs.contains(&key)
+            && let Some(stale) = dirs.iter().next().cloned()
+        {
+            dirs.remove(&stale);
+        }
+        dirs.insert(key);
+    }
+}
+
+fn is_browsed_parent(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let key = canonical_friendly_key(parent);
+    BROWSED_LOCAL_DIRS
+        .lock()
+        .is_ok_and(|dirs| dirs.contains(&key))
 }
 
 fn local_access_approved(operation: &str, path: &Path, identity: &str) -> Result<bool, String> {
@@ -296,6 +340,15 @@ fn ensure_local_access(path: &str, operation: &str) -> Result<LocalAccess, Strin
         .contains(&binding)
     {
         return Err("用户已取消该路径的本地文件访问授权".into());
+    }
+    // 上传读取 / 下载写入 / 面板内新建，只要目标位于用户已成功浏览过的目录，
+    // 就视为用户已在界面中点选确认，不再逐文件弹系统授权框。
+    // 文件身份仍在后续 fs_local 层强校验，防止授权后被替换。
+    if matches!(operation, "读取" | "写入") && is_browsed_parent(&absolute) {
+        return Ok(LocalAccess {
+            path: absolute,
+            identity,
+        });
     }
     if local_access_approved(operation, &absolute, &identity_key)? {
         return Ok(LocalAccess {
@@ -346,7 +399,7 @@ pub fn clear_local_denial(path: &str, operation: &str) -> Result<(), String> {
     let _prompt_guard = LOCAL_ACCESS_PROMPT_LOCK
         .lock()
         .map_err(|_| "本地授权队列已损坏")?;
-    let path = absolute.to_string_lossy();
+    let path = friendly_local_path(&absolute);
     if let Ok(mut denied) = DENIED_LOCAL_ACCESS.lock() {
         denied.retain(|entry| {
             let Some(rest) = entry.strip_prefix("local-root|") else {
@@ -358,7 +411,8 @@ pub fn clear_local_denial(path: &str, operation: &str) -> Result<(), String> {
             let Some((_, root)) = rest.split_once('|') else {
                 return true;
             };
-            granted_operation != operation || root != path
+            granted_operation != operation
+                || friendly_local_path(Path::new(root)) != path
         });
     }
     Ok(())
@@ -949,11 +1003,19 @@ pub async fn fs_exists(path: String) -> Result<bool, String> {
 #[tauri::command]
 pub async fn fs_list(path: String) -> Result<Vec<RemoteFileEntry>, String> {
     run_local_access(&path, "浏览", |access| {
-        fs_local::list_bound(
+        let list = fs_local::list_bound(
             access.path.to_string_lossy().as_ref(),
             access.identity.as_ref(),
         )
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| format!("{e:#}"))?;
+        remember_browsed_dir(&access.path);
+        Ok(list
+            .into_iter()
+            .map(|mut entry| {
+                entry.path = friendly_local_path(Path::new(&entry.path));
+                entry
+            })
+            .collect())
     })
     .await
 }
@@ -961,11 +1023,13 @@ pub async fn fs_list(path: String) -> Result<Vec<RemoteFileEntry>, String> {
 #[tauri::command]
 pub async fn fs_read(path: String) -> Result<FileContent, String> {
     run_local_access(&path, "读取", |access| {
-        fs_local::read_bound(
+        let mut content = fs_local::read_bound(
             access.path.to_string_lossy().as_ref(),
             access.identity.as_ref(),
         )
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| format!("{e:#}"))?;
+        content.path = friendly_local_path(Path::new(&content.path));
+        Ok(content)
     })
     .await
 }
@@ -1160,6 +1224,25 @@ mod tests {
             friendly_local_path(Path::new(r"\\?\UNC\server\share")),
             r"\\server\share"
         );
+        // 旧授权记录里带的扩展前缀仍能匹配新格式
+        assert!(local_grant_matches(
+            Path::new(r"D:\Desktop\data.csv"),
+            r"\\?\D:\Desktop\data.csv"
+        ));
+    }
+
+    #[test]
+    fn browsed_dir_authorizes_direct_children_only() {
+        let root = std::env::temp_dir().join(format!("mssh-browsed-{}", std::process::id()));
+        let nested = root.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        remember_browsed_dir(&canonical);
+        assert!(is_browsed_parent(&canonical.join("run_info.csv")));
+        assert!(is_browsed_parent(&canonical.join("new-file.txt")));
+        assert!(!is_browsed_parent(&canonical.join("sub").join("deep.csv")));
+        BROWSED_LOCAL_DIRS.lock().unwrap().clear();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
