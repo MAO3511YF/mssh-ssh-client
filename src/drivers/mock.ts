@@ -274,6 +274,18 @@ export class MockDriver implements Driver {
     return mockSnapshot(sessionId);
   }
 
+  // ===== 进程结束监控：浏览器演示环境没有系统通知，只提供空实现 =====
+  async processWatchAdd(): Promise<string> {
+    throw new Error("演示模式不支持进程监控");
+  }
+  async processWatchRemove(): Promise<void> {}
+  async processWatchList() {
+    return [];
+  }
+  processWatchSubscribe(): () => void {
+    return () => {};
+  }
+
   // ===== 凭据：浏览器演示环境只放内存，不落盘 =====
   private mockSecrets = new Map<string, string>();
   async secretSet(id: string, password: string, _host: string, _port: number, _username: string): Promise<void> {

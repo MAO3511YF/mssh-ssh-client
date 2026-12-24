@@ -823,6 +823,31 @@ pub async fn monitor_collect(
         .map_err(|e| format!("{e:#}"))
 }
 
+// ===== 进程结束监控 =====
+
+#[tauri::command]
+pub fn process_watch_add(
+    app: AppHandle,
+    session_id: String,
+    generation: u64,
+    pid: String,
+    label: String,
+) -> Result<String, String> {
+    require_generation(generation)?;
+    crate::process_watch::add(app, session_id, generation, pid, label)
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub fn process_watch_remove(id: String) -> Result<(), String> {
+    crate::process_watch::remove(&id).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub fn process_watch_list() -> Result<Vec<crate::process_watch::WatchStatus>, String> {
+    crate::process_watch::list().map_err(|e| format!("{e:#}"))
+}
+
 // ===== 本地文件系统 =====
 
 async fn run_local_access<T, F>(path: &str, operation: &str, action: F) -> Result<T, String>

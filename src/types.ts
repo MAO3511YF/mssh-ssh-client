@@ -277,6 +277,21 @@ export interface MonitorSnapshot {
   netHistory: number[];
 }
 
+/** 进程结束监控项（后端 process_watch 模块推送） */
+export interface ProcessWatchStatus {
+  id: string;
+  sessionId: string;
+  pid: number;
+  label: string;
+  /** watching / finished / error */
+  state: string;
+  detail: string | null;
+}
+
+export type ProcessWatchEvent =
+  | { type: "update"; watch: ProcessWatchStatus }
+  | { type: "finished"; watch: ProcessWatchStatus; notified: boolean };
+
 // ===== 驱动事件 =====
 
 export interface SshEventHandlers {
@@ -337,6 +352,14 @@ export interface Driver {
 
   // ===== 资源监控 =====
   collectMonitor(sessionId: string, generation?: number): Promise<MonitorSnapshot>;
+
+  // ===== 进程结束监控 =====
+  /** pid 传字符串由后端严格校验；返回监控 id */
+  processWatchAdd(sessionId: string, generation: number, pid: string, label: string): Promise<string>;
+  processWatchRemove(id: string): Promise<void>;
+  processWatchList(): Promise<ProcessWatchStatus[]>;
+  /** 订阅后端状态更新与结束事件，返回取消订阅函数 */
+  processWatchSubscribe(listener: (event: ProcessWatchEvent) => void): () => void;
 
   // ===== 凭据（密码不落 localStorage）=====
   /** 把密码交给系统加密存储（Windows DPAPI），只在当前用户下可解密 */

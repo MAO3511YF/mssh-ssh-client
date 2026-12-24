@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
 import {
-  Activity, Cpu, HardDrive, MemoryStick, Network, RefreshCw,
-  ThermometerSun, Unplug, Zap,
+  Activity, BellPlus, Cpu, HardDrive, MemoryStick, Network, RefreshCw,
+  ThermometerSun, Trash2, Unplug, Zap,
 } from "lucide-react";
+import { driver } from "../drivers";
+import { parsePidInput } from "../process-watch";
 import { monitorRegistry } from "../runtime";
-import type { ConnectionStatus, MonitorSnapshot } from "../types";
+import { useAppStore } from "../store";
+import type { ConnectionStatus, MonitorSnapshot, ProcessWatchStatus } from "../types";
 
 interface Props {
   sessionId: string | null;
@@ -87,6 +90,12 @@ function Stat({ label, value, sub }: { label: string; value: string; sub?: strin
 
 export function MonitorPanel({ sessionId, host, status, statusMessage }: Props) {
   const [snap, setSnap] = useState<MonitorSnapshot | null>(null);
+  const [pidInput, setPidInput] = useState("");
+  const [labelInput, setLabelInput] = useState("");
+  const [watches, setWatches] = useState<ProcessWatchStatus[]>([]);
+  const [watchError, setWatchError] = useState("");
+  const [adding, setAdding] = useState(false);
+  const showToast = useAppStore((s) => s.showToast);
 
   useEffect(() => {
     if (!sessionId) { setSnap(null); return; }
@@ -95,6 +104,64 @@ export function MonitorPanel({ sessionId, host, status, statusMessage }: Props) 
     setSnap(mon.snapshot());
     return mon.subscribe(setSnap);
   }, [sessionId]);
+
+  // 进程监控：后端任务独立于本组件，切换连接时按 sessionId 过滤
+  useEffect(() => {
+    if (!sessionId || status !== "connected") { setWatches([]); return; }
+    let active = true;
+    void driver.processWatchList().then((list) => {
+      if (active) setWatches(list.filter((w) => w.sessionId === sessionId));
+    }).catch(() => {});
+    const dispose = driver.processWatchSubscribe((event) => {
+      if (!active || event.watch.sessionId !== sessionId) return;
+      setWatches((prev) => prev.some((w) => w.id === event.watch.id)
+        ? prev.map((w) => (w.id === event.watch.id ? event.watch : w))
+        : [...prev, event.watch]);
+      // 系统通知成功时不再重复弹应用内提示；失败时保证提示不丢
+      if (event.type === "finished" && !event.notified) {
+        showToast(`${event.watch.label}（PID ${event.watch.pid}）${event.watch.detail ?? "已结束"}`, "info");
+      }
+    });
+    return () => { active = false; dispose(); };
+  }, [sessionId, status, showToast]);
+
+  const addWatch = async () => {
+    setWatchError("");
+    const raw = pidInput.trim();
+    const pid = parsePidInput(raw);
+    if (pid === null) {
+      setWatchError("PID 只能输入 1 - 4294967295 的数字");
+      return;
+    }
+    if (!sessionId) { setWatchError("连接尚未就绪"); return; }
+    const generation = driver.connectionGeneration?.(sessionId) ?? 0;
+    if (!generation) { setWatchError("连接尚未就绪，请稍后再试"); return; }
+    setAdding(true);
+    try {
+      const id = await driver.processWatchAdd(sessionId, generation, raw, labelInput.trim());
+      setWatches((prev) => prev.some((w) => w.id === id) ? prev : [...prev, {
+        id, sessionId, pid,
+        label: labelInput.trim() || `PID ${raw}`,
+        state: "watching",
+        detail: "正在确认进程…",
+      }]);
+      setPidInput("");
+      setLabelInput("");
+    } catch (e) {
+      setWatchError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  const removeWatch = async (id: string) => {
+    try {
+      await driver.processWatchRemove(id);
+      setWatches((prev) => prev.filter((w) => w.id !== id));
+    } catch (e) {
+      showToast(`移除监控失败：${e instanceof Error ? e.message : String(e)}`, "error");
+    }
+  };
 
   // 未连接（或尚未拿到真实采集数据）时不展示任何监控数值，只给出连接状态
   if (status !== "connected" || !snap) {
@@ -206,6 +273,50 @@ export function MonitorPanel({ sessionId, host, status, statusMessage }: Props) 
               ))}
             </tbody>
           </table>
+        </div>
+
+        <div className="mon-section">
+          <div className="mon-section-head"><span>进程监控</span><small>每 3 秒检查 · 结束弹通知</small></div>
+          <div className="pw-add-row">
+            <input
+              className="pw-input pw-pid"
+              inputMode="numeric"
+              placeholder="PID"
+              value={pidInput}
+              onChange={(e) => setPidInput(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") void addWatch(); }}
+              aria-label="进程 PID"
+            />
+            <input
+              className="pw-input"
+              placeholder="备注（可选）"
+              value={labelInput}
+              onChange={(e) => setLabelInput(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") void addWatch(); }}
+              aria-label="进程备注"
+            />
+            <button className="btn tiny primary pw-add" onClick={() => void addWatch()} disabled={adding} title="添加进程监控">
+              <BellPlus size={13} /> 监控
+            </button>
+          </div>
+          {watchError && <div className="pw-error">{watchError}</div>}
+          {watches.length === 0 ? (
+            <div className="pw-empty">输入后台进程的 PID，结束后会在右下角通知。</div>
+          ) : (
+            <table className="mon-table pw-table">
+              <thead><tr><th>PID</th><th>备注</th><th>状态</th><th /></tr></thead>
+              <tbody>
+                {watches.map((w) => (
+                  <tr key={w.id}>
+                    <td>{w.pid}</td>
+                    <td title={`${w.label}${w.detail ? ` · ${w.detail}` : ""}`}>{w.label}</td>
+                    <td><span className={`pw-state ${w.state}`}>{w.state === "watching" ? "监控中" : w.state === "finished" ? "已结束" : "已停止"}</span></td>
+                    <td><button className="pw-remove" title="移除监控" onClick={() => void removeWatch(w.id)}><Trash2 size={12} /></button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
     </div>

@@ -2,8 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
-  ConnectionStatus, Driver, EditorFile, FileContent, MonitorSnapshot, RemoteFileEntry,
-  SessionConfig, SshEventHandlers,
+  ConnectionStatus, Driver, EditorFile, FileContent, MonitorSnapshot, ProcessWatchEvent,
+  ProcessWatchStatus, RemoteFileEntry, SessionConfig, SshEventHandlers,
 } from "../types";
 
 /** Tauri 原生驱动，与后端 russh 通过 invoke/event 通信。 */
@@ -281,6 +281,38 @@ export class TauriDriver implements Driver {
   // ===== 资源监控 =====
   collectMonitor(sessionId: string, generation?: number) {
     return invoke<MonitorSnapshot>("monitor_collect", { sessionId, generation: generation ?? this.currentGeneration(sessionId) });
+  }
+
+  // ===== 进程结束监控 =====
+  processWatchAdd(sessionId: string, generation: number, pid: string, label: string) {
+    return invoke<string>("process_watch_add", { sessionId, generation, pid, label });
+  }
+  processWatchRemove(id: string) {
+    return invoke<void>("process_watch_remove", { id });
+  }
+  processWatchList() {
+    return invoke<ProcessWatchStatus[]>("process_watch_list");
+  }
+  processWatchSubscribe(listener: (event: ProcessWatchEvent) => void): () => void {
+    let disposed = false;
+    let unlisteners: Array<() => void> = [];
+    const registers = Promise.all([
+      listen<{ watch: ProcessWatchStatus }>("process://watch", (e) => {
+        listener({ type: "update", watch: e.payload.watch });
+      }),
+      listen<{ watch: ProcessWatchStatus; notified: boolean }>("process://finished", (e) => {
+        listener({ type: "finished", watch: e.payload.watch, notified: e.payload.notified });
+      }),
+    ]);
+    void registers.then((fns) => {
+      if (disposed) fns.forEach((fn) => fn());
+      else unlisteners = fns;
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      unlisteners.forEach((fn) => fn());
+      unlisteners = [];
+    };
   }
 
   // ===== 凭据：密码交给后端 DPAPI 加密，明文不回传前端 =====
