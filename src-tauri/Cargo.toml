@@ -33,8 +33,15 @@ serde_json = "1"
 russh = { version = "0.65.2", default-features = false, features = ["ring", "flate2", "rsa"] }
 # SFTP 子系统（客户端），与 russh 0.65 兼容
 russh-sftp = "3.0.1"
+# 独立 FTP/FTPS 协议客户端（与 SSH 的 SFTP 子系统分开建连）
+# deprecated 仅用于开启隐式 FTPS 入口；ring 后端避免 Windows 构建依赖 NASM
+suppaftp = { version = "13.1.0", default-features = false, features = ["tokio", "tokio-rustls-ring", "deprecated"] }
+# FTPS 服务端证书校验使用的公共根证书集合
+webpki-roots = "1"
 # 文件传输 base64 编解码
 base64 = "0.22"
+# 本地 PowerShell / CMD 伪终端（Windows ConPTY，Unix PTY）
+portable-pty = "0.9"
 # 异步运行时与通道写入所需的 Bytes
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 bytes = "1"
@@ -50,8 +57,10 @@ sha1 = "0.10"
 
 # Windows DPAPI：连接密码加密存储（CryptProtectData / CryptUnprotectData）
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # 集成测试里生成临时 SSH 服务端主机密钥
 rand = "0.10"
+# 真实 FTPS 端到端测试可从环境变量加载额外私有 CA
+rustls-pemfile = "2"

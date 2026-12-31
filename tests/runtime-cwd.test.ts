@@ -66,7 +66,7 @@ test("runtime publishes consecutive relative cd snapshots", async () => {
   unsubscribe();
 });
 
-test("runtime follows a locally typed absolute cd without any remote prompt", async () => {
+test("runtime follows only server-confirmed directories for custom prompts", async () => {
   (globalThis as { window?: unknown }).window = {};
   const bundled = await build({
     entryPoints: ["src/runtime.ts"],
@@ -82,17 +82,25 @@ test("runtime follows a locally typed absolute cd without any remote prompt", as
   let notified = "";
   const unsubscribe = runtime.onRemoteCd(id, (path) => { notified = path; });
 
-  // 自定义提示符：远端永远不会回报可识别的 cwd，只有本地键入的 cd 可用
+  // 本地键入只登记待确认命令，不乐观跳转。
   runtime.noteRemoteCommand(id, "cd /var/log");
+  assert.equal(runtime.remoteCwdSnapshot(id).path, "");
+  assert.equal(notified, "");
+
+  // shell integration 在自定义提示符前直接上报真实 $PWD，不需要解析提示符。
+  runtime.consumeRemoteOutput(id, "\x1b]6973;MSSH_CWD;/var/log\x07my-prompt> ");
   assert.equal(runtime.remoteCwdSnapshot(id).path, "/var/log");
   assert.equal(notified, "/var/log");
 
   runtime.noteRemoteCommand(id, "cd nginx");
+  assert.equal(runtime.remoteCwdSnapshot(id).path, "/var/log");
+  runtime.consumeRemoteOutput(id, "\x1b]6973;MSSH_CWD;/var/log/nginx\x07my-prompt> ");
   assert.equal(runtime.remoteCwdSnapshot(id).path, "/var/log/nginx");
   assert.equal(notified, "/var/log/nginx");
 
-  // 拿不准的命令不能改变 cwd
+  // 失败命令由服务端再次报告原目录，不能误跳到参数路径。
   runtime.noteRemoteCommand(id, "cd $HOME");
+  runtime.consumeRemoteOutput(id, "\x1b]6973;MSSH_CWD;/var/log/nginx\x07my-prompt> ");
   assert.equal(runtime.remoteCwdSnapshot(id).path, "/var/log/nginx");
 
   runtime.clearRemoteCwd(id);
@@ -136,6 +144,8 @@ test("runtime follows relative cd even when the server cannot expand ~", async (
 
   // 绝对路径 cd 不受影响
   runtime.noteRemoteCommand(id, "cd /tmp");
+  assert.equal(runtime.remoteCwdSnapshot(id).path, "/home/ubuntu/wenku");
+  runtime.consumeRemoteOutput(id, "\x1b]6973;MSSH_CWD;/tmp\x07ubuntu@VM-0-10-ubuntu:/tmp$ ");
   assert.equal(runtime.remoteCwdSnapshot(id).path, "/tmp");
 
   runtime.clearRemoteCwd(id);

@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { Plus, Terminal as TerminalIcon } from "lucide-react";
 import { useAppStore } from "../store";
 
@@ -13,7 +14,10 @@ interface Props {
 export function EmptyState({ onNew }: Props) {
   const sessions = useAppStore((s) => s.sessions);
   const openWorkspace = useAppStore((s) => s.openWorkspace);
-  const recent = [...sessions].sort((a, b) => b.createdAt - a.createdAt).slice(0, 4);
+  const recent = useMemo(
+    () => [...sessions].sort((a, b) => b.createdAt - a.createdAt).slice(0, 4),
+    [sessions],
+  );
 
   return (
     <div className="empty-state">
@@ -34,19 +38,21 @@ export function EmptyState({ onNew }: Props) {
 
       {recent.length > 0 ? (
         <>
-          <h2>还没有打开的终端</h2>
-          <p>点一个已保存的连接直接打开，也可以新建一个。</p>
           <div className="empty-recent">
             {recent.map((s) => (
               <button
                 key={s.id}
                 className="empty-recent-row"
                 onClick={() => openWorkspace(s)}
-                title={`打开 ${s.username}@${s.host}:${s.port}`}
+                title={s.type === "local"
+                  ? `打开本机${s.localShell === "cmd" ? " CMD" : " PowerShell"}`
+                  : `打开 ${s.username}@${s.host}:${s.port}`}
               >
                 <span className="empty-recent-dot" style={{ background: s.color ?? "var(--accent)" }} />
                 <span className="empty-recent-name">{s.name}</span>
-                <code className="empty-recent-host">{s.username}@{s.host}</code>
+                <code className="empty-recent-host">
+                  {s.type === "local" ? (s.localShell === "cmd" ? "本机 CMD" : "本机 PowerShell") : `${s.username}@${s.host}`}
+                </code>
                 <TerminalIcon size={14} className="empty-recent-open" />
               </button>
             ))}
@@ -55,8 +61,6 @@ export function EmptyState({ onNew }: Props) {
         </>
       ) : (
         <>
-          <h2>开始你的第一个 SSH 连接</h2>
-          <p>连接到远程主机，执行命令、传输文件并实时监控系统资源。</p>
           <button className="btn primary" onClick={onNew}><Plus size={16} /> 新建连接</button>
         </>
       )}

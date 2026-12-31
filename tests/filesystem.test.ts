@@ -135,3 +135,28 @@ test("mock create-new writes reject a second write to the same path", async () =
   await mock.sftpWriteNew("session", "/home/deploy/new.txt", "Zmlyc3Q=");
   await assert.rejects(() => mock.sftpWriteNew("session", "/home/deploy/new.txt", "c2Vjb25k"), /已存在/);
 });
+
+test("directory transfer summaries count nested folders and report partial failures", async () => {
+  const { directorySuccessText, directoryFailureText, transferErrorText } = await loadFunctions(
+    "../src/components/FileTransferPanel.tsx",
+    ["directorySuccessText", "directoryFailureText", "transferErrorText"],
+  );
+  assert.equal(
+    directorySuccessText("下载", { files: 5, dirs: 3, bytes: 100, failed: [] }),
+    "已下载 5 个文件、2 个子目录",
+  );
+  assert.equal(
+    directoryFailureText("上传", {
+      files: 4,
+      dirs: 2,
+      bytes: 80,
+      failed: ["超过 64 MB：文件过大", "旧文件：远端文件已存在", "坏名字：名称不合法"],
+    }),
+    "已上传 4 个文件、1 个子目录，但有 3 项失败：超过 64 MB：文件过大；旧文件：远端文件已存在 等 3 项",
+  );
+  assert.equal(
+    directoryFailureText("下载", { files: 0, dirs: 1, bytes: 0, failed: [] }, new Error("本地已存在同名文件或目录")),
+    "本地已存在同名文件或目录",
+  );
+  assert.equal(transferErrorText("会话已重连，传输已取消"), "会话已重连，传输已取消");
+});

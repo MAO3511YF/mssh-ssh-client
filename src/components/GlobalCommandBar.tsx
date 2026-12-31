@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AppWindow, Check, ChevronDown, History, Layers3, Minus, Send, Server, Trash2, X } from "lucide-react";
+import { AppWindow, Check, ChevronDown, History, Layers3, Minus, Send, Server, Terminal, Trash2, X } from "lucide-react";
 import { useAppStore } from "../store";
 
 type TargetState = { all: boolean; ids: string[] };
@@ -13,6 +13,8 @@ type ServerGroup = {
   host: string;
   port: number;
   color?: string;
+  meta: string;
+  local: boolean;
   ids: string[];
 };
 
@@ -38,7 +40,8 @@ export function GlobalCommandBar() {
 
   useEffect(() => { idxRef.current = commandHistory.length; }, [commandHistory.length]);
 
-  const connected = workspaces.filter((w) => w.status === "connected");
+  const connected = workspaces.filter((w) =>
+    w.status === "connected" && (w.session.type === "ssh" || w.session.type === "local"));
   const connectedIds = connected.map((w) => w.runtimeId);
   const validIdSet = new Set(connectedIds);
 
@@ -46,7 +49,8 @@ export function GlobalCommandBar() {
   const groups = useMemo<ServerGroup[]>(() => {
     const map = new Map<string, ServerGroup>();
     for (const w of connected) {
-      const key = `${w.session.username}@${w.session.host}:${w.session.port}`;
+      const isLocal = w.session.type === "local";
+      const key = isLocal ? `local:${w.runtimeId}` : `${w.session.username}@${w.session.host}:${w.session.port}`;
       const group = map.get(key);
       if (group) group.ids.push(w.runtimeId);
       else map.set(key, {
@@ -56,6 +60,8 @@ export function GlobalCommandBar() {
         host: w.session.host,
         port: w.session.port,
         color: w.session.color,
+        meta: isLocal ? `本机 · ${w.session.localShell === "cmd" ? "CMD" : "PowerShell"}` : `${w.session.username}@${w.session.host}:${w.session.port}`,
+        local: isLocal,
         ids: [w.runtimeId],
       });
     }
@@ -143,11 +149,12 @@ export function GlobalCommandBar() {
     const sentTargets: typeof targets = [];
     targets.forEach((w, i) => { if (writeToWorkspace(w.runtimeId, value, { recordHistory: i === 0 })) sentTargets.push(w); });
     if (sentTargets.length === 0) return;
-    const serverCount = new Set(sentTargets.map((w) => `${w.session.username}@${w.session.host}:${w.session.port}`)).size;
+    const targetCount = new Set(sentTargets.map((w) =>
+      w.session.type === "local" ? `local:${w.runtimeId}` : `${w.session.username}@${w.session.host}:${w.session.port}`)).size;
     showToast(
-      sentTargets.length === serverCount
-        ? `已发送到 ${serverCount} 台服务器`
-        : `已发送到 ${serverCount} 台服务器（${sentTargets.length} 个窗口）`,
+      sentTargets.length === targetCount
+        ? `已发送到 ${targetCount} 个终端`
+        : `已发送到 ${targetCount} 个目标（${sentTargets.length} 个窗口）`,
       "success"
     );
     setDraft("");
@@ -170,8 +177,8 @@ export function GlobalCommandBar() {
   const targetLabel = selectedCount === 0
     ? "选择发送目标"
     : allSelected
-      ? "全部服务器"
-      : `已选 ${selectedServers} 台服务器`;
+      ? "全部终端"
+      : `已选 ${selectedServers} 个目标`;
 
   return (
     <div className="global-bar">
@@ -201,7 +208,6 @@ export function GlobalCommandBar() {
           <div className="gb-pop-head">
             <div>
               <div className="gb-pop-title">发送目标</div>
-              <div className="gb-pop-sub">同一台服务器的多个窗口合并为一台，勾选即全部接收</div>
             </div>
             <button className="gb-pop-close" onClick={() => setMenuOpen(false)} title="关闭" aria-label="关闭">
               <X size={14} />
@@ -218,17 +224,17 @@ export function GlobalCommandBar() {
               <span className={`gb-check${allSelected ? " checked" : ""}`}>{allSelected && <Check size={12} strokeWidth={3} />}</span>
               <span className="gb-row-icon all"><AppWindow size={15} /></span>
               <span className="gb-row-text">
-                <span className="gb-row-name">所有服务器</span>
+                <span className="gb-row-name">所有终端</span>
                 <span className="gb-row-meta">
                   {connected.length > groups.length
-                    ? `${groups.length} 台服务器 · ${connected.length} 个终端`
-                    : "广播到全部已连接终端"}
+                    ? `${groups.length} 个目标 · ${connected.length} 个终端`
+                    : ""}
                 </span>
               </span>
               <span className="gb-row-count">{groups.length}</span>
             </button>
 
-            <div className="gb-pop-divider"><span>服务器列表</span></div>
+            <div className="gb-pop-divider"><span>终端列表</span></div>
 
             {groups.length > 0 ? groups.map((g) => {
               const on = g.ids.filter((id) => selectedIdSet.has(id)).length;
@@ -241,22 +247,24 @@ export function GlobalCommandBar() {
                   onClick={() => toggleGroup(g)}
                   role="checkbox"
                   aria-checked={partial ? "mixed" : checked}
-                  title={g.ids.length > 1 ? `${g.name} 上打开了 ${g.ids.length} 个终端` : `${g.username}@${g.host}:${g.port}`}
+                  title={g.ids.length > 1 ? `${g.name} 上打开了 ${g.ids.length} 个终端` : g.meta}
                 >
                   <span className={`gb-check${checked ? " checked" : ""}${partial ? " partial" : ""}`}>
                     {checked ? <Check size={12} strokeWidth={3} /> : partial ? <Minus size={12} strokeWidth={3} /> : null}
                   </span>
-                  <span className="gb-row-icon" style={{ color: g.color ?? "var(--accent)" }}><Server size={15} /></span>
+                  <span className="gb-row-icon" style={{ color: g.color ?? "var(--accent)" }}>
+                    {g.local ? <Terminal size={15} /> : <Server size={15} />}
+                  </span>
                   <span className="gb-row-text">
                     <span className="gb-row-name">{g.name}</span>
-                    <span className="gb-row-meta">{g.username}@{g.host}:{g.port}</span>
+                    <span className="gb-row-meta">{g.meta}</span>
                   </span>
                   {g.ids.length > 1
                     ? <span className="gb-row-count multi" title={`该服务器有 ${g.ids.length} 个终端`}>{g.ids.length} 个终端</span>
                     : <span className="gb-row-dot" />}
                 </button>
               );
-            }) : <div className="gb-pop-empty">暂无已连接服务器</div>}
+            }) : null}
           </div>
 
           <div className="gb-pop-foot">
@@ -293,7 +301,6 @@ export function GlobalCommandBar() {
           <div className="gb-pop-head">
             <div>
               <div className="gb-pop-title">命令历史</div>
-              <div className="gb-pop-sub">最近 {commandHistory.length} 条 · 点击回填，输入框 ↑/↓ 也可翻阅</div>
             </div>
             <button className="gb-pop-close" onClick={() => setHistoryOpen(false)} title="关闭" aria-label="关闭">
               <X size={14} />
@@ -310,10 +317,10 @@ export function GlobalCommandBar() {
                 <span className="gb-hist-idx">{commandHistory.length - i}</span>
                 <span className="gb-hist-cmd">{cmd}</span>
               </button>
-            )) : <div className="gb-pop-empty">暂无历史命令</div>}
+            )) : null}
           </div>
           <div className="gb-pop-foot">
-            <span className="gb-pop-summary">仅本次运行，不写入磁盘</span>
+            <span className="spacer" />
             <button className="gb-pop-done danger" onClick={() => { clearHistory(); showToast("命令历史已清空", "success"); }}>
               <Trash2 size={13} /> 清空
             </button>
@@ -324,10 +331,10 @@ export function GlobalCommandBar() {
 
       <input
         className="gb-input"
+        aria-label="命令"
         value={draft}
         onChange={(e) => { idxRef.current = commandHistory.length; setDraft(e.target.value); }}
         onKeyDown={onKey}
-        placeholder="输入命令，↑/↓ 翻阅历史"
         spellCheck={false}
       />
       <button className="gb-send" onClick={broadcast} title="群发命令" disabled={!draft.trim()}>

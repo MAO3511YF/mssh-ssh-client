@@ -80,7 +80,6 @@ export function DeleteSessionDialog({ session, onClose }: CloseProps & { session
         </div>
         <div className="modal-body">
           <p className="confirm-text">确定删除连接 <b>{session.name}</b> 吗？<br /><span>({session.username}@{session.host}:{session.port})</span></p>
-          <p className="confirm-hint">仅删除保存的连接配置，不会影响已经打开的连接。</p>
         </div>
         <div className="modal-foot">
           <span className="spacer" />
@@ -156,7 +155,7 @@ export function DeleteFolderDialog({ name, onClose }: CloseProps & { name: strin
               </label>
             </>
           ) : (
-            <p className="confirm-hint">该工作区为空，删除不会影响任何连接。</p>
+            <p className="confirm-hint" />
           )}
         </div>
         <div className="modal-foot">

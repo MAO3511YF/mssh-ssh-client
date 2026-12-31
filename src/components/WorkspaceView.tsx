@@ -1,4 +1,5 @@
 import { createContext, useContext, useState, type DragEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { CircleAlert, Columns2, LoaderCircle, Minimize2, Wifi, WifiOff, X, type LucideIcon } from "lucide-react";
 import { useAppStore } from "../store";
@@ -30,7 +31,7 @@ interface DndCtx {
 }
 const DndContext = createContext<DndCtx | null>(null);
 
-export function WorkspaceView() {
+export function WorkspaceView({ tabsSlot }: { tabsSlot: HTMLElement | null }) {
   const panes = useAppStore((s) => s.panes);
   const workspaces = useAppStore((s) => s.workspaces);
   const focusedPane = useAppStore((s) => s.focusedPane);
@@ -69,7 +70,15 @@ export function WorkspaceView() {
     children.push(
       <Panel key={`p-${i}`} order={i + 1} defaultSize={100 / panes.length} minSize={12} className="view-pane">
         <DndContext.Provider value={{ drag, over, setDrag, setOver, dropToPane, dropToTab, dropToSplit, clear }}>
-          <PaneView pane={pane} index={i} paneCount={panes.length} maxPanes={maxPanes} byId={byId} focused={focusedPane === i} />
+          <PaneView
+            pane={pane}
+            index={i}
+            paneCount={panes.length}
+            maxPanes={maxPanes}
+            byId={byId}
+            focused={focusedPane === i}
+            tabsSlot={panes.length === 1 ? tabsSlot : null}
+          />
         </DndContext.Provider>
       </Panel>
     );
@@ -78,13 +87,15 @@ export function WorkspaceView() {
   return <div className="workspace-view"><PanelGroup direction="horizontal" className="view-group">{children}</PanelGroup></div>;
 }
 
-function PaneView({ pane, index, paneCount, maxPanes, byId, focused }: {
+function PaneView({ pane, index, paneCount, maxPanes, byId, focused, tabsSlot }: {
   pane: TabPane; index: number; paneCount: number; maxPanes: number; byId: Map<string, Workspace>; focused: boolean;
+  tabsSlot: HTMLElement | null;
 }) {
   const dnd = useContext(DndContext)!;
   const setFocusedPane = useAppStore((s) => s.setFocusedPane);
   const allWorkspaces = useAppStore((s) => s.workspaces);
   const activeWs = pane.activeTab ? byId.get(pane.activeTab) : undefined;
+  const hasTerminalShell = !!activeWs && activeWs.session.type !== "transfer";
   /** 同一连接开多个终端时给标签编号（腾讯云 · 2），否则两个标签完全同名分不清 */
   const tabLabel = (rid: string) => {
     const ws = byId.get(rid)!;
@@ -109,8 +120,7 @@ function PaneView({ pane, index, paneCount, maxPanes, byId, focused }: {
     dnd.dropToPane(index);
   };
 
-  return (
-    <div className={`pane ${focused ? "focused" : ""}`} onMouseDown={() => setFocusedPane(index)}>
+  const tabbar = (
       <div className="tabbar">
         <div
           className={`tabbar-tabs ${dnd.over === `pane-${index}` ? "drop-target" : ""}`}
@@ -202,6 +212,11 @@ function PaneView({ pane, index, paneCount, maxPanes, byId, focused }: {
           />
         )}
       </div>
+  );
+
+  return (
+    <div className={`pane ${focused ? "focused" : ""} ${hasTerminalShell ? "terminal-pane" : ""}`} onMouseDown={() => setFocusedPane(index)}>
+      {tabsSlot ? createPortal(tabbar, tabsSlot) : tabbar}
 
       <div className="pane-body">
         {activeWs ? (

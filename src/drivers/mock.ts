@@ -1,5 +1,5 @@
 import type {
-  Driver, EditorFile, FileContent, MonitorSnapshot, RemoteFileEntry, SessionConfig, SshEventHandlers,
+  Driver, EditorFile, FileContent, LocalShell, MonitorSnapshot, RemoteFileEntry, SessionConfig, SshEventHandlers, TransferProtocol,
 } from "../types";
 
 const FILES: Record<string, string[]> = {
@@ -22,18 +22,27 @@ export class MockDriver implements Driver {
   private lineBuf = new Map<string, string>();
   private localFiles = new Map<string, string>();
   private remoteFiles = new Map<string, string>();
+  private localShells = new Map<string, LocalShell>();
 
   async connect(config: SessionConfig, handlers: SshEventHandlers) {
     this.handlers.set(config.id, handlers);
     this.cwd.set(config.id, "/home/deploy");
     this.previousCwd.delete(config.id);
     this.lineBuf.set(config.id, "");
+    const localShell = config.type === "local" ? (config.localShell ?? "powershell") : null;
+    if (localShell) this.localShells.set(config.id, localShell);
+    else this.localShells.delete(config.id);
     handlers.onStatus(config.id, "connecting");
     await new Promise((r) => setTimeout(r, 420));
     if (this.handlers.get(config.id) !== handlers) return;
     handlers.onStatus(config.id, "connected");
     // 预览模式固定打印一条欢迎信息：真实 SSH 的提示符来自服务器，客户端不该伪造
-    {
+    if (localShell) {
+      const banner = localShell === "cmd"
+        ? "Microsoft Windows [版本 10.0.26100.0]\r\n(c) Microsoft Corporation。保留所有权利。\r\n\r\n"
+        : "PowerShell 7.5.0\r\n版权所有（C）Microsoft Corporation。保留所有权利。\r\n\r\n";
+      handlers.onData(config.id, banner + this.localPrompt(localShell));
+    } else {
       const banner = [
         `\x1b[38;2;79;124;255mSSH\x1b[0m 已连接到 \x1b[1m${config.username}@${config.host}\x1b[0m:${config.port}`,
         `工作区: ${config.directory}`,
@@ -46,6 +55,7 @@ export class MockDriver implements Driver {
 
   async testConnection(config: SessionConfig): Promise<string> {
     await new Promise((r) => setTimeout(r, 420));
+    if (config.type === "local") return "本地终端无需测试连接";
     return `连接成功：${config.host}:${config.port}（演示模式，${config.authMethod} 认证通过）`;
   }
 
@@ -87,6 +97,11 @@ export class MockDriver implements Driver {
   private execute(sessionId: string, line: string) {
     const h = this.handlers.get(sessionId);
     if (!h) return;
+    const localShell = this.localShells.get(sessionId);
+    if (localShell) {
+      this.executeLocal(sessionId, localShell, line);
+      return;
+    }
     if (!line.trim()) {
       const cwd = this.cwd.get(sessionId) ?? "/home/deploy";
       h.onData(sessionId, `deploy@mssh:${cwd}$ `);
@@ -161,6 +176,53 @@ export class MockDriver implements Driver {
     h.onData(sessionId, `deploy@mssh:${cwd}$ `);
   }
 
+  private localPrompt(shell: LocalShell): string {
+    return shell === "cmd" ? "C:\\Users\\Mao> " : "PS C:\\Users\\Mao> ";
+  }
+
+  private executeLocal(sessionId: string, shell: LocalShell, line: string) {
+    const h = this.handlers.get(sessionId);
+    if (!h) return;
+    const input = line.trim();
+    if (!input) { h.onData(sessionId, this.localPrompt(shell)); return; }
+    const [cmd] = input.split(/\s+/);
+    let out = "";
+    switch (cmd.toLowerCase()) {
+      case "echo":
+        out = input.slice(cmd.length).trim();
+        break;
+      case "clear":
+      case "cls":
+        h.onData(sessionId, "\x1b[2J\x1b[H");
+        break;
+      case "pwd":
+        out = "C:\\Users\\Mao";
+        break;
+      case "whoami":
+        out = "desktop-mao\\mao";
+        break;
+      case "dir":
+      case "ls":
+        out = shell === "cmd"
+          ? " 驱动器 C 中的卷没有标签。\r\n C:\\Users\\Mao 的目录\r\n\r\n2026/12/29  09:00    <DIR>          Desktop\r\n2026/12/29  09:00    <DIR>          Documents\r\n2026/12/29  09:00    <DIR>          Downloads"
+          : "\r\n    Directory: C:\\Users\\Mao\r\n\r\nMode                 LastWriteTime         Length Name\r\n----                 -------------         ------ ----\r\nd----          2026/12/29     09:00                Desktop\r\nd----          2026/12/29     09:00                Documents\r\nd----          2026/12/29     09:00                Downloads";
+        break;
+      case "date":
+        out = new Date().toLocaleString("zh-CN");
+        break;
+      case "exit":
+        h.onStatus(sessionId, "closed");
+        h.onClosed(sessionId);
+        return;
+      default:
+        out = shell === "cmd"
+          ? `'${cmd}' 不是内部或外部命令，也不是可运行的程序\r\n或批处理文件。`
+          : `${cmd} : 无法将“${cmd}”项识别为 cmdlet、函数、脚本文件或可运行程序的名称。`;
+    }
+    if (out) h.onData(sessionId, out + "\r\n");
+    h.onData(sessionId, this.localPrompt(shell));
+  }
+
   resize() {
     // Mock 无需处理
   }
@@ -172,6 +234,7 @@ export class MockDriver implements Driver {
     this.cwd.delete(sessionId);
     this.previousCwd.delete(sessionId);
     this.lineBuf.delete(sessionId);
+    this.localShells.delete(sessionId);
   }
 
   // ===== SFTP：浏览器演示用本地假数据 =====
@@ -214,14 +277,17 @@ export class MockDriver implements Driver {
     };
   }
   async sftpReadTransfer(_sessionId: string, path: string): Promise<FileContent> {
+    await new Promise((r) => setTimeout(r, 620));
     return this.sftpRead(_sessionId, path);
   }
   async sftpWrite(sessionId: string, path: string, data: string): Promise<number> {
+    await new Promise((r) => setTimeout(r, 520));
     const real = this.resolvePath(sessionId, path);
     this.remoteFiles.set(real, data);
     return atob(data).length;
   }
   async sftpWriteNew(sessionId: string, path: string, data: string): Promise<number> {
+    await new Promise((r) => setTimeout(r, 520));
     const real = this.resolvePath(sessionId, path);
     if (FILES[real] !== undefined || this.remoteFiles.has(real)) throw new Error("远端文件已存在，默认上传拒绝覆盖");
     this.remoteFiles.set(real, data);
@@ -230,6 +296,11 @@ export class MockDriver implements Driver {
   async sftpRename(): Promise<void> { /* noop */ }
   async sftpRemove(): Promise<void> { /* noop */ }
   async sftpCreate(): Promise<void> { /* noop */ }
+  async ftpConnectCompanion(sshSessionId: string, protocol: TransferProtocol): Promise<string> {
+    if (protocol === "sftp") return sshSessionId;
+    return `${sshSessionId}::ftp`;
+  }
+  async ftpDisconnectCompanion(): Promise<void> { /* browser demo */ }
 
   // ===== 本地文件系统：浏览器演示用假数据 =====
   async fsHome(): Promise<string> { return "C:\\Users\\Demo"; }
@@ -247,14 +318,17 @@ export class MockDriver implements Driver {
     ] as RemoteFileEntry[];
   }
   async fsRead(p: string): Promise<FileContent> {
+    await new Promise((r) => setTimeout(r, 420));
     return { path: p, contentBase64: "", isText: true, size: 0 };
   }
   async fsValidateUpload(): Promise<void> { /* browser demo */ }
   async fsWrite(path: string, data: string): Promise<number> {
+    await new Promise((r) => setTimeout(r, 420));
     this.localFiles.set(path, data);
     return 0;
   }
   async fsWriteNew(path: string, data: string): Promise<number> {
+    await new Promise((r) => setTimeout(r, 420));
     if (this.localFiles.has(path)) throw new Error("目标文件已存在，拒绝覆盖");
     this.localFiles.set(path, data);
     return 0;
@@ -288,6 +362,7 @@ export class MockDriver implements Driver {
 
   // ===== 凭据：浏览器演示环境只放内存，不落盘 =====
   private mockSecrets = new Map<string, string>();
+  private mockPassphrases = new Map<string, string>();
   async secretSet(id: string, password: string, _host: string, _port: number, _username: string): Promise<void> {
     this.mockSecrets.set(id, password);
   }
@@ -296,5 +371,14 @@ export class MockDriver implements Driver {
   }
   async secretRemove(id: string): Promise<void> {
     this.mockSecrets.delete(id);
+  }
+  async keyPassphraseSet(id: string, passphrase: string, _host: string, _port: number, _username: string): Promise<void> {
+    this.mockPassphrases.set(id, passphrase);
+  }
+  async keyPassphraseHas(id: string): Promise<boolean> {
+    return this.mockPassphrases.has(id);
+  }
+  async keyPassphraseRemove(id: string): Promise<void> {
+    this.mockPassphrases.delete(id);
   }
 }

@@ -9,9 +9,14 @@ import { build } from "esbuild";
 
 const storeModule = `
 import { useSyncExternalStore } from "react";
+const sessionFor = () => globalThis.__filePanelStoreSession;
 let state = {
   preferences: { terminalFollowCd: true, rightClick: "menu" },
-  workspaces: [{ runtimeId: "session", status: "connected" }],
+  workspaces: [{ runtimeId: "session", status: "connected", get session() { return sessionFor(); } }],
+  transfers: [],
+  beginTransfer: () => "test-transfer",
+  finishTransfer: () => {},
+  clearTransfers: () => {},
   showToast: () => {}, writeToWorkspace: () => true,
 };
 const listeners = new Set();
@@ -65,8 +70,14 @@ export const driver = {
   },
   sftpRemove: async (...args) => { record("sftpRemove", args); },
   sftpCreate: async () => {},
+  ftpConnectCompanion: async (sshSessionId, protocol) => {
+    record("ftpConnectCompanion", [sshSessionId, protocol]);
+    return sshSessionId + "::ftp";
+  },
+  ftpDisconnectCompanion: async (...args) => { record("ftpDisconnectCompanion", args); },
   collectMonitor: async () => null,
   secretSet: async () => {}, secretHas: async () => false, secretRemove: async () => {},
+  keyPassphraseSet: async () => {}, keyPassphraseHas: async () => false, keyPassphraseRemove: async () => {},
 };
 `;
 
@@ -81,7 +92,7 @@ const iconsModule = `
 import React from "react";
 const Icon = () => null;
 export const ArrowLeft = Icon, ArrowRight = Icon, ArrowUpFromLine = Icon, ArrowDownToLine = Icon,
-  ChevronLeft = Icon, ChevronRight = Icon,
+  Check = Icon, ChevronDown = Icon, ChevronLeft = Icon, ChevronRight = Icon,
   Copy = Icon, Crosshair = Icon, File = Icon, FilePlus2 = Icon, Folder = Icon, FolderOpen = Icon,
   Pencil = Icon, RefreshCw = Icon, Trash2 = Icon, X = Icon;
 `;
@@ -409,7 +420,10 @@ test("cancelled upload read is retried only after clearing that exact binding", 
     });
     await act(async () => { rowByText(renderer!, "deploy.sh").props.onClick(); });
     await act(async () => {
-      buttonByText(renderer!, "上传").props.onClick();
+      const upload = renderer!.root.findAllByType("button")
+        .find((node) => node.props["aria-label"] === "上传 deploy.sh");
+      assert.ok(upload, "missing row quick upload button");
+      upload.props.onClick({ stopPropagation() {} });
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     assert.equal(state.calls.filter(([name]) => name === "fsRead").length, 1);
@@ -465,6 +479,85 @@ test("file panel restores saved remote directory and supports back/forward histo
     assert.equal(remotePath(renderer!), "/home/ubuntu");
   } finally {
     if (renderer) await act(async () => renderer!.unmount());
+    rmSync(outfile, { force: true });
+    rmSync(runtimeFile, { force: true });
+  }
+});
+
+test("SSH file panel keeps listing files after switching to FTPS and FTP", async () => {
+  (globalThis as { window?: unknown }).window = {
+    setTimeout, setInterval, clearInterval, innerWidth: 1280, innerHeight: 800,
+  };
+  (globalThis as { document?: unknown }).document = {
+    body: {}, addEventListener() {}, removeEventListener() {}, querySelector: () => null,
+  };
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: () => null, setItem: () => {}, removeItem: () => {},
+  };
+  const state = {
+    calls: [] as unknown[][],
+    generation: 1,
+    remoteItems: [
+      { name: "remote.txt", type: "file", path: "/home/ubuntu/remote.txt" },
+    ],
+  };
+  (globalThis as { __filePanelTest?: unknown }).__filePanelTest = state;
+  (globalThis as { __filePanelStoreSession?: unknown }).__filePanelStoreSession = {
+    type: "ssh", host: "VM-0-10-ubuntu", port: 22, username: "ubuntu",
+  };
+  const runtimeFile = path.resolve(`src-tauri/target/runtime-cwd-${process.pid}.mjs`);
+  await bundleRuntime(runtimeFile);
+  const { panel, runtime, outfile } = await loadPanel(runtimeFile);
+  let renderer: TestRenderer.ReactTestRenderer | undefined;
+  const wait = () => new Promise((resolve) => setTimeout(resolve, 0));
+  try {
+    runtime!.configureRemoteCwd("session", { username: "ubuntu", host: "VM-0-10-ubuntu" });
+    runtime!.consumeRemoteOutput("session", "ubuntu@VM-0-10-ubuntu:/home/ubuntu$ ");
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(panel.FileTransferPanel, {
+        host: "VM-0-10-ubuntu", protocol: "sftp", runtimeId: "session",
+      }));
+      await wait();
+      await wait();
+    });
+    rowByText(renderer!, "remote.txt");
+
+    const switchProtocol = async (label: string) => {
+      const trigger = renderer!.root.findAllByType("button")
+        .find((node) => String(node.props.className).includes("tf-proto-trigger"));
+      assert.ok(trigger);
+      await act(async () => {
+        trigger.props.onClick({
+          stopPropagation() {},
+          currentTarget: { getBoundingClientRect: () => ({ left: 0, bottom: 0 }) },
+        });
+      });
+      const option = renderer!.root.findAllByType("button")
+        .find((node) => {
+          if (!String(node.props.className).includes("tf-proto-option")) return false;
+          const text = nodeText(node);
+          return label === "FTP" ? text.startsWith("FTP明文") : text.startsWith(label);
+        });
+      assert.ok(option, `missing protocol option ${label}`);
+      await act(async () => {
+        option.props.onClick();
+        await wait();
+        await wait();
+      });
+      assert.equal(nodeText(renderer!.root.findAllByType("button")
+        .find((node) => String(node.props.className).includes("tf-proto-trigger"))).trim(), label);
+      rowByText(renderer!, "remote.txt");
+    };
+
+    await switchProtocol("FTPS");
+    assert.ok(state.calls.some(([name, , proto]) => name === "ftpConnectCompanion" && proto === "ftps"));
+    await switchProtocol("FTP");
+    assert.ok(state.calls.some(([name, , proto]) => name === "ftpConnectCompanion" && proto === "ftp"));
+    await switchProtocol("SFTP");
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
+    delete (globalThis as { __filePanelTest?: unknown }).__filePanelTest;
+    delete (globalThis as { __filePanelStoreSession?: unknown }).__filePanelStoreSession;
     rmSync(outfile, { force: true });
     rmSync(runtimeFile, { force: true });
   }

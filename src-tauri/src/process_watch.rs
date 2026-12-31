@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::watch;
 use tokio::time::{Duration, sleep};
@@ -144,6 +144,9 @@ struct WatchEvent {
 struct FinishedEvent {
     watch: WatchStatus,
     notified: bool,
+    /// 事件发生时主窗口是否处于前台（可见、未最小化且获得焦点）。
+    /// 后台完成由 Rust 直接发系统通知；前台完成不打扰用户，由前端亮数字角标。
+    foreground: bool,
 }
 
 struct WatchEntry {
@@ -192,15 +195,34 @@ async fn finish(
         return;
     }
     let status = update_status(entry, state, Some(reason.clone()));
-    let body = format!("{} (PID {}) {}", status.label, status.pid, reason);
-    let notified = app
-        .notification()
-        .builder()
-        .title("MSSH 进程监控")
-        .body(body)
-        .show()
-        .is_ok();
-    let _ = app.emit("process://finished", FinishedEvent { watch: status, notified });
+    // 只有主窗口确实在用户眼前时才走应用内数字角标；其他情况都算后台，需要系统通知。
+    let foreground = app
+        .get_webview_window("main")
+        .map(|window| {
+            window.is_focused().unwrap_or(false)
+                && window.is_visible().unwrap_or(true)
+                && !window.is_minimized().unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let notified = if foreground {
+        false
+    } else {
+        let body = format!("{} (PID {}) {}", status.label, status.pid, reason);
+        app.notification()
+            .builder()
+            .title("MSSH 进程监控")
+            .body(body)
+            .show()
+            .is_ok()
+    };
+    let _ = app.emit(
+        "process://finished",
+        FinishedEvent {
+            watch: status,
+            notified,
+            foreground,
+        },
+    );
 }
 
 /// 添加监控，返回监控 id。PID 与 generation 都在后端校验，前端传字符串避免精度问题。
@@ -246,7 +268,9 @@ pub fn add(
     let task_entry = entry.clone();
     let task_app = app.clone();
     let task_session = session_id.clone();
-    tokio::spawn(async move {
+    // Commands are dispatched from Tauri's main thread; use its shared async runtime
+    // instead of calling tokio::spawn directly (no reactor is active there).
+    tauri::async_runtime::spawn(async move {
         let mut baseline: Option<PsProbe> = None;
         let mut misses = 0u32;
         let mut errors = 0u32;

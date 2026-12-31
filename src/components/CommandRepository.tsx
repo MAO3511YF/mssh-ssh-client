@@ -57,17 +57,17 @@ export function CommandRepositoryContent({ onClose }: Props) {
   return (
     <>
       <div className="repo-toolbar">
-        <div className="search-input"><Search size={15} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索命令…" /></div>
+        <div className="search-input"><Search size={15} /><input aria-label="搜索命令" value={query} onChange={(e) => setQuery(e.target.value)} /></div>
         <button className="btn primary tiny" onClick={() => startEdit()}><Plus size={14} /> 新增命令</button>
       </div>
 
       {editing && (
         <div className="repo-editor">
           <div className="repo-editor-grid">
-            <label className="field"><span>名称</span><input autoFocus={!form.id} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="例如：查看磁盘" /></label>
+            <label className="field"><span>名称</span><input autoFocus={!form.id} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></label>
             <label className="field"><span>分组</span><input value={form.group} onChange={(e) => setForm({ ...form, group: e.target.value })} /></label>
-            <label className="field wide"><span>命令内容</span><input value={form.command} onChange={(e) => setForm({ ...form, command: e.target.value })} placeholder="df -h" spellCheck={false} /></label>
-            <label className="field wide"><span>说明</span><input value={form.description ?? ""} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="可选" /></label>
+            <label className="field wide"><span>命令内容</span><input value={form.command} onChange={(e) => setForm({ ...form, command: e.target.value })} spellCheck={false} /></label>
+            <label className="field wide"><span>说明</span><input value={form.description ?? ""} onChange={(e) => setForm({ ...form, description: e.target.value })} /></label>
           </div>
           <div className="repo-editor-foot">
             <button className="btn ghost tiny" onClick={() => setEditing(null)}>取消</button>
@@ -97,7 +97,7 @@ export function CommandRepositoryContent({ onClose }: Props) {
             ))}
           </div>
         ))}
-        {grouped.length === 0 && <div className="repo-empty">没有匹配的命令</div>}
+        {grouped.length === 0 && <div className="repo-empty" />}
       </div>
     </>
   );

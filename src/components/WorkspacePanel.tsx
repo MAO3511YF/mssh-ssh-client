@@ -3,6 +3,7 @@ import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { terminalRegistry } from "../runtime";
 import { useAppStore } from "../store";
+import { isStandaloneFtpProtocol } from "../protocols";
 import type { Workspace } from "../types";
 import { TerminalView } from "./TerminalView";
 import { FileTransferPanel } from "./FileTransferPanel";
@@ -15,10 +16,28 @@ interface Props {
 export function WorkspacePanel({ workspace, active }: Props) {
   const { runtimeId, session, filesOpen } = workspace;
   const toggleFiles = useAppStore((s) => s.toggleFiles);
+  const fileOnly = session.type === "transfer" && isStandaloneFtpProtocol(session.protocol);
+  const localOnly = session.type === "local";
 
   useEffect(() => {
-    if (active) terminalRegistry.get(runtimeId)?.focus();
-  }, [active, runtimeId]);
+    if (active && !fileOnly) terminalRegistry.get(runtimeId)?.focus();
+  }, [active, fileOnly, runtimeId]);
+
+  if (fileOnly) {
+    return (
+      <div className="wpanel-files-only">
+        <FileTransferPanel key={runtimeId} host={session.host} protocol={session.protocol ?? "ftp"} runtimeId={runtimeId} />
+      </div>
+    );
+  }
+
+  if (localOnly) {
+    return (
+      <div className="wpanel-local-only">
+        <TerminalView sessionId={runtimeId} />
+      </div>
+    );
+  }
 
   return (
     <PanelGroup direction="vertical" className="wpanel-group">

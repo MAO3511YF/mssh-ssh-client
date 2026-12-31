@@ -32,7 +32,7 @@ export function FolderDialog({ onClose }: Props) {
         <div className="modal-body">
           <label className="field wide">
             <span>工作区名称 <b>*</b></span>
-            <input autoFocus value={name} onChange={(e) => { setName(e.target.value); setError(""); }} onKeyDown={(e) => { if (e.key === "Enter") submit(); }} placeholder="例如：生产环境" />
+            <input autoFocus aria-label="工作区名称" value={name} onChange={(e) => { setName(e.target.value); setError(""); }} onKeyDown={(e) => { if (e.key === "Enter") submit(); }} />
             {error && <small className="err">{error}</small>}
           </label>
         </div>

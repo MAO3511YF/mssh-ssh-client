@@ -666,9 +666,9 @@ export function EditorDialogContent({ onClose }: Props) {
             <span>远程文件</span>
           </div>
           <div className="editor-files-list">
-            {!runtimeId && <div className="editor-empty">未连接服务器<br />可在下方写本地草稿</div>}
+            {!runtimeId && <div className="editor-empty" />}
             {runtimeId && loadingDir && entries.length === 0 && <div className="editor-empty">加载中…</div>}
-            {runtimeId && !loadingDir && sorted.length === 0 && <div className="editor-empty">空目录</div>}
+            {runtimeId && !loadingDir && sorted.length === 0 && <div className="editor-empty" />}
             {sorted.map((e) => {
               const path = e.path ?? rjoin(cwd, e.name);
               const isOpen = remote?.path === path;
@@ -698,7 +698,7 @@ export function EditorDialogContent({ onClose }: Props) {
             <button className="icon-btn tiny" title="新建草稿" onClick={askNewScript}><FilePlus2 size={15} /></button>
           </div>
           <div className="editor-files-list editor-drafts">
-            {drafts.length === 0 && <div className="editor-empty">暂无草稿</div>}
+            {drafts.length === 0 && <div className="editor-empty" />}
             {drafts.map((f) => (
               <div
                 key={f.id}
@@ -721,10 +721,10 @@ export function EditorDialogContent({ onClose }: Props) {
           <div className="editor-bar">
             <div className="editor-path">
               <input
+                aria-label="远程目录路径"
                 value={pathDraft}
                 onChange={(e) => setPathDraft(e.target.value)}
                 onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void navigate(); } }}
-                placeholder="远程目录路径，回车跳转"
                 spellCheck={false}
                 disabled={!runtimeId}
               />
@@ -741,7 +741,6 @@ export function EditorDialogContent({ onClose }: Props) {
           {!active ? (
             <div className="editor-placeholder">
               <FilePlus2 size={36} strokeWidth={1.3} />
-              <p>点击左侧文件打开，或新建一个脚本</p>
               <button className="btn secondary tiny" onClick={askNewScript}>新建脚本</button>
             </div>
           ) : (
@@ -803,13 +802,13 @@ export function EditorDialogContent({ onClose }: Props) {
                 <div className="editor-find">
                   <Search size={13} />
                   <input
+                    aria-label="查找"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") { e.preventDefault(); findIn(query, e.shiftKey ? -1 : 1); }
                       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setBar(null); codeRef.current?.focus(); }
                     }}
-                    placeholder="查找…"
                     spellCheck={false}
                   />
                   <span className="editor-find-count">{query ? `${matchCount} 处` : ""}</span>
@@ -823,13 +822,13 @@ export function EditorDialogContent({ onClose }: Props) {
                 <div className="editor-goto">
                   <span>跳转到行</span>
                   <input
+                    aria-label="行号"
                     value={lineInput}
                     onChange={(e) => setLineInput(e.target.value.replace(/[^\d]/g, ""))}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") { e.preventDefault(); gotoLine(Number(lineInput) || 1); }
                       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setBar(null); codeRef.current?.focus(); }
                     }}
-                    placeholder="行号"
                   />
                   <button className="btn tiny" onClick={() => gotoLine(Number(lineInput) || 1)}>跳转</button>
                   <button className="icon-btn tiny" title="关闭" onClick={() => { setBar(null); codeRef.current?.focus(); }}><X size={13} /></button>
@@ -839,6 +838,7 @@ export function EditorDialogContent({ onClose }: Props) {
               <textarea
                 ref={codeRef}
                 className="editor-code"
+                aria-label={remote ? "远程文件预览" : "草稿内容"}
                 value={active.content}
                 readOnly={!!remote}
                 onChange={(e) => { if (!remote) update({ content: e.target.value }); }}
@@ -846,7 +846,6 @@ export function EditorDialogContent({ onClose }: Props) {
                 style={{ fontSize: preferences.editorFontSize, tabSize: preferences.editorTabSize }}
                 wrap={preferences.editorWordWrap ? "soft" : "off"}
                 spellCheck={false}
-                placeholder={remote ? "只读预览" : "# 在此输入草稿内容…"}
               />
               <div className="editor-status">
                 <span>{active.language}</span>

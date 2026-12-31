@@ -4,13 +4,16 @@ export const TYPE_META: Record<ConnectionType, { label: string; short: string }>
   ssh: { label: "SSH 终端", short: "SSH" },
   transfer: { label: "文件传输", short: "SFTP" },
   scp: { label: "SCP 传输", short: "SCP" },
+  local: { label: "本地终端", short: "LOCAL" },
 };
 
-export const CONNECTION_TYPES: ConnectionType[] = ["ssh", "transfer", "scp"];
+export const CONNECTION_TYPES: ConnectionType[] = ["ssh", "transfer", "scp", "local"];
 
 export const PROTOCOLS: { value: TransferProtocol; label: string }[] = [
   { value: "sftp", label: "SFTP" },
   { value: "ftp", label: "FTP" },
+  { value: "ftps", label: "FTPS（显式 TLS）" },
+  { value: "ftps-implicit", label: "FTPS（隐式 TLS）" },
 ];
 
 export const AUTH_METHODS: { value: AuthType; label: string }[] = [

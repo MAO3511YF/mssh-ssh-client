@@ -23,10 +23,15 @@ pub struct SessionConfig {
     /// 密码用 Zeroizing 承载：drop 时自动把堆内存清零，Debug 输出也会遮蔽内容。
     /// 注意这只覆盖本进程内的副本；russh 认证接口要求 Into<String>，其内部副本无法控制。
     pub password: Option<Zeroizing<String>>,
+    /// 加密私钥口令：与密码一样只在内存中传递，持久化时由 DPAPI 凭据库保存。
+    pub key_passphrase: Option<Zeroizing<String>>,
     /// 凭据库中保存该密码时使用的原始连接 id；标签的 runtimeId 只是会话实例 id
     pub secret_id: Option<String>,
     pub private_key_path: Option<String>,
     pub protocol: Option<String>,
+    /// 本地终端类型：powershell / cmd；仅 kind=local 时使用
+    #[serde(default)]
+    pub local_shell: Option<String>,
     /// 侧栏 / 标签页圆点颜色（纯展示用，后端不解读）
     pub color: Option<String>,
     /// JS number 是毫秒时间戳

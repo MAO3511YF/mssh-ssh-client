@@ -1,7 +1,8 @@
 // ===== 连接与会话 =====
 
-export type ConnectionType = "ssh" | "transfer" | "scp";
-export type TransferProtocol = "sftp" | "ftp";
+export type ConnectionType = "ssh" | "transfer" | "scp" | "local";
+export type LocalShell = "powershell" | "cmd";
+export type TransferProtocol = "sftp" | "ftp" | "ftps" | "ftps-implicit";
 export type ConnectionStatus = "idle" | "connecting" | "connected" | "error" | "closed";
 export type AuthType = "password" | "privateKey" | "agent" | "none";
 
@@ -16,6 +17,8 @@ export interface SessionConfig {
   directory: string;
   authMethod: AuthType;
   password?: string;
+  /** 仅连接时临时传给后端：加密私钥的口令，绝不写入 localStorage */
+  keyPassphrase?: string;
   privateKeyPath?: string;
   /** 仅连接时临时传给后端：凭据库中对应的原始连接 id（标签运行时 id 不带这个字段落盘） */
   secretId?: string;
@@ -24,6 +27,8 @@ export interface SessionConfig {
   /** 仅连接时临时传给后端：用户已确认「该主机指纹变了，替换旧记录」 */
   trustChangedHostKey?: boolean;
   protocol?: TransferProtocol;
+  /** 仅 type=local：启动本机 PowerShell 或 CMD */
+  localShell?: LocalShell;
   /** 侧栏 / 标签页的圆点颜色，用来区分不同环境或用途 */
   color?: string;
   createdAt: number;
@@ -35,6 +40,26 @@ export interface Workspace {
   status: ConnectionStatus;
   statusMessage?: string;
   filesOpen: boolean;
+}
+
+/** 一次文件传输的方向：上传 = 本地 → 远端，下载 = 远端 → 本地 */
+export type TransferDirection = "upload" | "download";
+export type TransferStatus = "running" | "done" | "error";
+
+/** 右侧传输列表中的一条运行期记录（不落盘，应用重启后清空） */
+export interface TransferRecord {
+  id: string;
+  direction: TransferDirection;
+  name: string;
+  /** 远端主机名，用于区分不同连接的传输 */
+  host: string;
+  source: string;
+  destination: string;
+  size?: number;
+  status: TransferStatus;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
 }
 
 /** 一个视图窗格：持有若干标签及当前激活的标签（VS Code editor group 风格） */
@@ -290,7 +315,7 @@ export interface ProcessWatchStatus {
 
 export type ProcessWatchEvent =
   | { type: "update"; watch: ProcessWatchStatus }
-  | { type: "finished"; watch: ProcessWatchStatus; notified: boolean };
+  | { type: "finished"; watch: ProcessWatchStatus; notified: boolean; foreground: boolean };
 
 // ===== 驱动事件 =====
 
@@ -325,6 +350,10 @@ export interface Driver {
   sftpRename(sessionId: string, from: string, to: string, generation?: number, overwrite?: boolean): Promise<void>;
   sftpRemove(sessionId: string, path: string, isDir: boolean, generation?: number): Promise<void>;
   sftpCreate(sessionId: string, path: string, isDir: boolean, generation?: number): Promise<void>;
+  /** 在既有 SSH 会话上派生同一主机的 FTP/FTPS 文件会话，返回远端操作使用的会话 id。 */
+  ftpConnectCompanion(sshSessionId: string, protocol: TransferProtocol): Promise<string>;
+  /** 关闭由该 SSH 会话派生的 FTP/FTPS 辅助会话（没有时无操作）。 */
+  ftpDisconnectCompanion(sshSessionId: string): Promise<void>;
 
   // ===== 本地文件系统 =====
   fsHome(): Promise<string>;
@@ -369,4 +398,8 @@ export interface Driver {
   secretHas(id: string): Promise<boolean>;
   /** 删除该连接保存的密码 */
   secretRemove(id: string): Promise<void>;
+  /** 保存加密私钥口令（同样经系统加密存储，并与连接绑定） */
+  keyPassphraseSet(id: string, passphrase: string, host: string, port: number, username: string): Promise<void>;
+  keyPassphraseHas(id: string): Promise<boolean>;
+  keyPassphraseRemove(id: string): Promise<void>;
 }

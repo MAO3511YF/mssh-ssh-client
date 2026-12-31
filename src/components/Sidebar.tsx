@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { useAppStore } from "../store";
 import { TYPE_META } from "../constants";
+import { transferProtocolLabel } from "../protocols";
 import type { DirectoryGroup } from "../sidebarTypes";
 
 interface Props {
@@ -126,7 +127,7 @@ export function Sidebar({
           <div className="cmd-search-box">
             <div className="cmd-search-input">
               <Search size={14} />
-              <input autoFocus value={commandQuery} onChange={(e) => setCommandQuery(e.target.value)} placeholder="搜索命令…" />
+              <input autoFocus aria-label="搜索命令" value={commandQuery} onChange={(e) => setCommandQuery(e.target.value)} />
             </div>
             <div className="cmd-search-results">
               {results.map((c) => (
@@ -143,7 +144,7 @@ export function Sidebar({
                   <code>{c.command}</code>
                 </button>
               ))}
-              {results.length === 0 && <div className="cmd-search-empty">无匹配命令</div>}
+              {results.length === 0 && <div className="cmd-search-empty" />}
             </div>
             <button className="cmd-search-manage" onClick={onRepo}>
               <Library size={13} /> 管理命令仓库
@@ -170,7 +171,7 @@ export function Sidebar({
         </div>
         <div className="side-tree-body">
           {groups.length === 0 ? (
-            <div className="empty-list">还没有工作区，点右侧的文件夹图标新建</div>
+            <div className="empty-list" />
           ) : groups.map((g) => (
             <div className="dir-group" key={g.name}>
               <div className="dir-row">
@@ -184,7 +185,7 @@ export function Sidebar({
               </div>
               {!collapsed.has(g.name) && (
                 <div className="dir-items">
-                  {g.empty && <div className="dir-empty">空工作区</div>}
+                  {g.empty && <div className="dir-empty" />}
                   {g.items.map((s) => (
                     <div className="dir-row" key={s.id}>
                       <button
@@ -199,8 +200,14 @@ export function Sidebar({
                       >
                         <span className="session-color" style={{ background: s.color ?? "var(--accent)" }} />
                         <span className="session-name">{s.name}</span>
-                        <span className="session-host">{s.host}</span>
-                        <span className="session-type">{TYPE_META[s.type].short}</span>
+                        <span className="session-host">{s.type === "local" ? "本机" : s.host}</span>
+                        <span className="session-type">
+                          {s.type === "transfer"
+                            ? transferProtocolLabel(s.protocol, true)
+                            : s.type === "local"
+                              ? (s.localShell === "cmd" ? "CMD" : "PS")
+                              : TYPE_META[s.type].short}
+                        </span>
                       </button>
                       <button className="row-more" title="连接操作" onClick={(e) => openSessionMenu(s.id, e)}><MoreHorizontal size={15} /></button>
                     </div>
@@ -215,7 +222,7 @@ export function Sidebar({
       <div className="side-foot">
         <div className="side-foot-stats">
           <div className="side-foot-item" title="已保存的连接数"><Server size={14} /><span>{sessions.length} 个连接</span></div>
-          <div className="side-foot-item" title="当前打开的终端数"><Terminal size={14} /><span>{workspaces.length} 个终端</span></div>
+          <div className="side-foot-item" title="当前打开的会话数"><Terminal size={14} /><span>{workspaces.length} 个会话</span></div>
         </div>
         {/* 品牌文字放在右侧；图标已去掉，保持底栏简洁 */}
         {preferences.brandVisible && (

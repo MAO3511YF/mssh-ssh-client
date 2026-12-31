@@ -3,7 +3,7 @@ export interface CwdPromptContext {
   host: string;
 }
 
-export type CwdSource = "osc7" | "osc1337" | "osc633" | "osc9" | "prompt" | "command";
+export type CwdSource = "osc7" | "osc1337" | "osc633" | "osc9" | "integration" | "prompt" | "command";
 
 export interface CwdReport {
   path: string;
@@ -347,6 +347,13 @@ export class TerminalCwdParser {
     this.oscEsc = false;
     if (overflow) return;
 
+    // MSSH 在 bash/zsh/fish 的每次提示符前由远端 shell 直接上报 $PWD。
+    // 这是服务端确认值，不受自定义提示符、别名、复合命令或失败的 cd 影响。
+    if (payload.startsWith("6973;MSSH_CWD;")) {
+      const path = normalizeRemotePath(payload.slice("6973;MSSH_CWD;".length));
+      if (path) reports.push({ path, source: "integration" });
+      return;
+    }
     if (payload.startsWith("7;")) {
       const value = osc7Path(payload.slice(2));
       if ((!this.commandActive || !this.hasSubmittedCommand) && value && this.acceptOscAuthority(value.authority)) {

@@ -72,12 +72,12 @@ const DISCONNECT_TIMEOUT: TokioDuration = TokioDuration::from_secs(2);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
-struct Utf8Decoder {
+pub(crate) struct Utf8Decoder {
     pending: Vec<u8>,
 }
 
 impl Utf8Decoder {
-    fn decode(&mut self, data: &[u8]) -> String {
+    pub(crate) fn decode(&mut self, data: &[u8]) -> String {
         self.pending.extend_from_slice(data);
         let bytes = std::mem::take(&mut self.pending);
         let mut out = String::new();
@@ -159,6 +159,20 @@ struct SshSession {
     generation: u64,
     sink: Sink,
     lock_scope: String,
+    host: String,
+    port: u16,
+    username: String,
+    auth_method: String,
+    secret_id: String,
+}
+
+/// 当前存活 SSH 会话的连接身份，仅用于派生同一主机上的辅助 FTP/FTPS 会话。
+pub struct CompanionIdentity {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_method: String,
+    pub secret_id: String,
 }
 
 /// sessionId -> 活动会话。std Mutex 只做极短的插入/取出，绝不跨 await 持有。
@@ -860,8 +874,24 @@ async fn authenticate(handle: &mut SessionHandle, config: &SessionConfig) -> Res
                 bail!("未配置私钥路径");
             }
             let path = expand_tilde(raw);
-            let key = load_secret_key(&path, None)
-                .with_context(|| format!("读取私钥失败: {}", path.display()))?;
+            let passphrase = config
+                .key_passphrase
+                .as_deref()
+                .map(|value| value.as_str())
+                .filter(|value| !value.is_empty());
+            let key = load_secret_key(&path, passphrase).with_context(|| {
+                if passphrase.is_some() {
+                    format!(
+                        "读取私钥失败: {}（私钥口令错误，或私钥格式不受支持）",
+                        path.display()
+                    )
+                } else {
+                    format!(
+                        "读取私钥失败: {}（若私钥已加密，请在连接里填写私钥口令）",
+                        path.display()
+                    )
+                }
+            })?;
             // RSA key 需要告诉服务端支持哪种签名 hash
             let hash = handle.best_supported_rsa_hash().await?.flatten();
             handle
@@ -903,6 +933,105 @@ async fn authenticate(handle: &mut SessionHandle, config: &SessionConfig) -> Res
     Ok(())
 }
 
+/// 启动 POSIX 交互 shell 时注入一个只读的 PWD 上报钩子。
+///
+/// 提示符由用户配置决定，不能靠正则猜目录。这里在 bash/zsh/fish 的每次
+/// prompt 前发送私有 OSC 6973；前端只接受服务端 shell 自己报告的路径。
+const POSIX_SHELL_BOOTSTRAP: &str = r#"shell=${SHELL:-/bin/sh}
+name=${shell##*/}
+case "$name" in
+bash)
+  exec "$shell" --rcfile /dev/fd/3 -i 3<<'__MSSH_BASH__' </dev/tty
+if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
+__mssh_report_cwd() {
+  case "$PWD" in *$'\a'*|*$'\e'*|*$'\r'*|*$'\n'*) return ;; esac
+  printf '\033]6973;MSSH_CWD;%s\007' "$PWD"
+}
+case "$(declare -p PROMPT_COMMAND 2>/dev/null)" in
+  "declare -a"*) PROMPT_COMMAND=(__mssh_report_cwd "${PROMPT_COMMAND[@]}") ;;
+  *) PROMPT_COMMAND="__mssh_report_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+esac
+__MSSH_BASH__
+  ;;
+zsh)
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/mssh-zsh.XXXXXX") || exec "$shell" -i </dev/tty
+  export MSSH_ZSH_TMP="$tmp"
+  export MSSH_ORIG_ZDOTDIR="${ZDOTDIR:-$HOME}"
+  cat > "$tmp/.zshrc" <<'__MSSH_ZSH__'
+export ZDOTDIR="$MSSH_ORIG_ZDOTDIR"
+if [ -r "$ZDOTDIR/.zshrc" ]; then . "$ZDOTDIR/.zshrc"; fi
+__mssh_report_cwd() {
+  case "$PWD" in *$'\a'*|*$'\e'*|*$'\r'*|*$'\n'*) return ;; esac
+  printf '\033]6973;MSSH_CWD;%s\007' "$PWD"
+}
+__mssh_cleanup() {
+  rm -f "$MSSH_ZSH_TMP/.zshrc"
+  rmdir "$MSSH_ZSH_TMP" 2>/dev/null
+  precmd_functions=(${precmd_functions:#__mssh_cleanup})
+  unfunction __mssh_cleanup 2>/dev/null
+}
+typeset -ga precmd_functions
+precmd_functions+=(__mssh_report_cwd __mssh_cleanup)
+__MSSH_ZSH__
+  ZDOTDIR="$tmp" exec "$shell" -i </dev/tty
+  ;;
+fish)
+  exec "$shell" -i --init-command='functions -q fish_prompt; and functions -c fish_prompt __mssh_orig_prompt; function fish_prompt; printf "\033]6973;MSSH_CWD;%s\007" "$PWD"; if functions -q __mssh_orig_prompt; __mssh_orig_prompt; end; end' </dev/tty
+  ;;
+*)
+  exec "$shell" -i </dev/tty
+  ;;
+esac
+"#;
+
+fn bootstrap_command() -> String {
+    format!(
+        "printf %s '{}' | base64 -d | /bin/sh",
+        B64.encode(POSIX_SHELL_BOOTSTRAP)
+    )
+}
+
+/// 先用一次性 exec 通道确认服务器支持 POSIX sh 与 base64；Windows 或受限
+/// 服务器不满足时保持普通 shell，连接不会因为注入失败而中断。
+async fn supports_posix_bootstrap(handle: &mut SessionHandle) -> bool {
+    let Ok(mut channel) = handle.channel_open_session().await else {
+        return false;
+    };
+    if channel
+        .exec(
+            true,
+            "command -v base64 >/dev/null 2>&1 && test -d /dev/fd && printf MSSH_POSIX_BOOTSTRAP",
+        )
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    timeout(CHANNEL_OP_TIMEOUT, async {
+        let mut output = Vec::new();
+        loop {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => {
+                    output.extend_from_slice(&data);
+                    if output
+                        .windows(b"MSSH_POSIX_BOOTSTRAP".len())
+                        .any(|part| part == b"MSSH_POSIX_BOOTSTRAP")
+                    {
+                        return true;
+                    }
+                }
+                Some(russh::ChannelMsg::ExitStatus { .. })
+                | Some(russh::ChannelMsg::Failure)
+                | Some(russh::ChannelMsg::Close)
+                | None => return false,
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// `ssh_connect`：始终返回 Ok，失败通过 status(error) 告诉前端，
 /// 避免前端 `void driver.connect()` 产生未处理的 Promise rejection。
 pub async fn connect(sink: Sink, mut config: SessionConfig) -> Result<()> {
@@ -912,6 +1041,14 @@ pub async fn connect(sink: Sink, mut config: SessionConfig) -> Result<()> {
     }
     let host = config.host.clone();
     let port = config.port;
+    let username = config.username.clone();
+    let auth_method = config.auth_method.clone();
+    // SSH 连接前 config.secret_id 指向持久化连接 id；认证结束后它会被清掉，
+    // 这里先保存下来，供同一主机上的 FTP/FTPS 文件面板安全复用凭据。
+    let secret_id = config
+        .secret_id
+        .clone()
+        .unwrap_or_else(|| session_id.clone());
     let generation = if config.client_generation == 0 {
         NEXT_GENERATION.fetch_add(1, Ordering::SeqCst)
     } else {
@@ -1033,14 +1170,20 @@ pub async fn connect(sink: Sink, mut config: SessionConfig) -> Result<()> {
 
                 // 认证完成后明文密码就不再需要了：置 None 会 drop 掉 Zeroizing。
                 config.password = None;
+                config.key_passphrase = None;
                 config.secret_id = None;
 
+                let posix_bootstrap = supports_posix_bootstrap(&mut handle).await;
                 let mut channel = handle.channel_open_session().await?;
                 routing.set_terminal(channel.id());
                 channel
                     .request_pty(false, "xterm-256color", 80, 24, 0, 0, &[])
                     .await?;
-                channel.request_shell(true).await?;
+                if posix_bootstrap {
+                    channel.exec(true, bootstrap_command()).await?;
+                } else {
+                    channel.request_shell(true).await?;
+                }
 
                 // request_shell 只是把请求放入发送队列；必须等服务器确认后才报告 connected。
                 timeout(CHANNEL_OP_TIMEOUT, async {
@@ -1092,6 +1235,11 @@ pub async fn connect(sink: Sink, mut config: SessionConfig) -> Result<()> {
                         generation,
                         sink: sink.clone(),
                         lock_scope: format!("{}|{}|{}", config.host.to_ascii_lowercase(), config.port, config.username),
+                        host: host.clone(),
+                        port,
+                        username: username.clone(),
+                        auth_method: auth_method.clone(),
+                        secret_id: secret_id.clone(),
                     },
                 );
                 Ok::<bool, anyhow::Error>(true)
@@ -1476,6 +1624,25 @@ pub fn session_handle_generation(
     Ok((s.handle.clone(), s.routing.clone()))
 }
 
+/// 只对当前存活的 SSH 会话返回连接身份，供后端自行派生 FTP/FTPS 目标，
+/// 前端不能借此指定任意主机或用户名。
+pub fn companion_identity(session_id: &str) -> Result<CompanionIdentity> {
+    let sessions = SESSIONS.lock().map_err(|_| anyhow!("会话表已损坏"))?;
+    let session = sessions
+        .get(session_id)
+        .ok_or_else(|| anyhow!("SSH 会话不存在或已断开"))?;
+    if session.closed.load(Ordering::SeqCst) {
+        bail!("SSH 会话已断开");
+    }
+    Ok(CompanionIdentity {
+        host: session.host.clone(),
+        port: session.port,
+        username: session.username.clone(),
+        auth_method: session.auth_method.clone(),
+        secret_id: session.secret_id.clone(),
+    })
+}
+
 /// 开一个子通道并登记到路由（数据不会污染终端）。
 /// 调用方负责用完后 release_subchannel。
 pub async fn open_subchannel(
@@ -1684,6 +1851,23 @@ mod tests {
         assert_eq!(decoder.decode(&[b'a', 0xff, b'b']), "a\u{FFFD}b");
         assert_eq!(decoder.decode(&[0xf0, 0x9f]), "");
         assert_eq!(decoder.decode(&[0x98, 0x80]), "😀");
+    }
+
+    #[test]
+    fn shell_integration_reclaims_terminal_stdin_and_reports_real_pwd() {
+        let exec_lines: Vec<&str> = POSIX_SHELL_BOOTSTRAP
+            .lines()
+            .filter(|line| line.contains("exec \"$shell\""))
+            .collect();
+        assert_eq!(exec_lines.len(), 5);
+        for line in exec_lines {
+            assert!(
+                line.trim_end().ends_with("</dev/tty"),
+                "交互 shell 必须从终端而不是 bootstrap 管道读取输入: {line}"
+            );
+        }
+        assert_eq!(POSIX_SHELL_BOOTSTRAP.matches("]6973;MSSH_CWD;").count(), 3);
+        assert!(bootstrap_command().contains(&B64.encode(POSIX_SHELL_BOOTSTRAP)));
     }
 
     #[tokio::test]

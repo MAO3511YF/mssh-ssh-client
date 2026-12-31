@@ -2,7 +2,7 @@ import type { Terminal } from "@xterm/xterm";
 import type { Monitor } from "./monitor";
 import { driver } from "./drivers";
 import {
-  commandCwd, normalizeRemotePath, TerminalCwdParser, type CwdPromptContext, type CwdReport,
+  normalizeRemotePath, TerminalCwdParser, type CwdPromptContext, type CwdReport,
 } from "./terminal-cwd";
 
 /** 非序列化的运行时实例registry，与 zustand store 分离。 */
@@ -85,13 +85,6 @@ export function configureRemoteCwd(sessionId: string, context: CwdPromptContext)
 export function noteRemoteCommand(sessionId: string, line: string | null, acceptPrompt = true) {
   cwdParsers.get(sessionId)?.noteCommand(line, acceptPrompt);
   if (acceptPrompt && line && /^cd(?:\s|$)/.test(line.trim())) forceCwd.add(sessionId);
-  // 本地键入的 cd 即时跟随：真实 shell 的自定义提示符（starship/oh-my-zsh 等）
-  // 不会被 OSC/提示符解析器识别，这时用户亲自输入的 cd 就是唯一可信的 cwd 来源。
-  // 只有推断出绝对路径才采纳，拿不准就交给远端上报，避免误判。
-  const guessed = commandCwd(line, sessionCwd.get(sessionId) ?? "", remoteHome.get(sessionId));
-  if (acceptPrompt && guessed) {
-    acceptCwdReport(sessionId, { path: guessed, source: "command" });
-  }
 }
 
 export function noteRemotePaste(sessionId: string) {

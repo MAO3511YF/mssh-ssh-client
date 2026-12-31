@@ -1,9 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { isStandaloneFtpProtocol } from "../protocols";
 import type {
   ConnectionStatus, Driver, EditorFile, FileContent, MonitorSnapshot, ProcessWatchEvent,
-  ProcessWatchStatus, RemoteFileEntry, SessionConfig, SshEventHandlers,
+  ProcessWatchStatus, RemoteFileEntry, SessionConfig, SshEventHandlers, TransferProtocol,
 } from "../types";
 
 /** Tauri 原生驱动，与后端 russh 通过 invoke/event 通信。 */
@@ -24,6 +25,10 @@ export class TauriDriver implements Driver {
   private listenerReady?: Promise<void>;
   private connectionGenerations = new Map<string, number>();
   private connectedSessions = new Set<string>();
+  private ftpSessions = new Set<string>();
+  private ftpCompanions = new Map<string, { sessionId: string; generation: number; protocol: TransferProtocol }>();
+  private companionGenerations = new Map<string, number>();
+  private localSessions = new Set<string>();
   private closing = new Set<string>();
   private writeQueues = new Map<string, WriteQueue>();
   private pendingResizes = new Map<string, { generation: number; cols: number; rows: number }>();
@@ -76,6 +81,7 @@ export class TauriDriver implements Driver {
 
   async connect(config: SessionConfig, handlers: SshEventHandlers) {
     await this.ensureListeners();
+    if (this.ftpCompanions.has(config.id)) await this.ftpDisconnectCompanion(config.id);
     const generation = (this.connectionGenerations.get(config.id) ?? 0) + 1;
     this.connectionGenerations.set(config.id, generation);
     this.connectedSessions.delete(config.id);
@@ -89,12 +95,22 @@ export class TauriDriver implements Driver {
     }
     this.writeQueues.delete(config.id);
     this.handlers.set(config.id, handlers);
+    const isFtp = config.type === "transfer" && isStandaloneFtpProtocol(config.protocol);
+    const isLocal = config.type === "local";
+    if (isFtp) this.ftpSessions.add(config.id);
+    else this.ftpSessions.delete(config.id);
+    if (isLocal) this.localSessions.add(config.id);
+    else this.localSessions.delete(config.id);
     try {
-      await invoke("ssh_connect", { config: { ...config, clientGeneration: generation } });
+      await invoke(isFtp ? "ftp_connect" : isLocal ? "local_pty_connect" : "ssh_connect", {
+        config: { ...config, clientGeneration: generation },
+      });
     } catch (err) {
       if (this.connectionGenerations.get(config.id) === generation) {
         handlers.onStatus(config.id, "error", String(err));
         this.handlers.delete(config.id);
+        this.ftpSessions.delete(config.id);
+        this.localSessions.delete(config.id);
       }
       throw err;
     }
@@ -109,10 +125,15 @@ export class TauriDriver implements Driver {
   }
 
   testConnection(config: SessionConfig): Promise<string> {
-    return invoke<string>("ssh_test", { config });
+    if (config.type === "local") return Promise.resolve("本地终端无需测试连接");
+    return invoke<string>(
+      config.type === "transfer" && isStandaloneFtpProtocol(config.protocol) ? "ftp_test" : "ssh_test",
+      { config },
+    );
   }
 
   write(sessionId: string, data: string) {
+    if (this.ftpSessions.has(sessionId)) return;
     if (this.closing.has(sessionId)) return;
     const generation = this.connectionGenerations.get(sessionId) ?? 0;
     let queue = this.writeQueues.get(sessionId);
@@ -144,7 +165,9 @@ export class TauriDriver implements Driver {
         queue.chunks = [];
         queue.chars = 0;
         try {
-          await invoke("ssh_write", { sessionId, generation: queue.generation, data });
+          await invoke(this.localSessions.has(sessionId) ? "local_pty_write" : "ssh_write", {
+            sessionId, generation: queue.generation, data,
+          });
         } catch (err) {
           if (this.connectionGenerations.get(sessionId) === queue.generation && !this.closing.has(sessionId)) {
             this.handlers.get(sessionId)?.onWriteError?.(sessionId, String(err));
@@ -159,6 +182,7 @@ export class TauriDriver implements Driver {
   }
 
   resize(sessionId: string, cols: number, rows: number) {
+    if (this.ftpSessions.has(sessionId)) return;
     const generation = this.connectionGenerations.get(sessionId) ?? 0;
     if (!generation || this.closing.has(sessionId)) return;
     if (!this.connectedSessions.has(sessionId)) {
@@ -169,23 +193,30 @@ export class TauriDriver implements Driver {
   }
 
   private sendResize(sessionId: string, generation: number, cols: number, rows: number) {
-    void invoke("ssh_resize", { sessionId, generation, cols, rows }).catch(() => {
+    void invoke(this.localSessions.has(sessionId) ? "local_pty_resize" : "ssh_resize", {
+      sessionId, generation, cols, rows,
+    }).catch(() => {
       // A resize races connection startup and must never be treated as a lost write.
     });
   }
 
   async disconnect(sessionId: string) {
+    if (this.ftpCompanions.has(sessionId)) await this.ftpDisconnectCompanion(sessionId);
     const generation = this.connectionGenerations.get(sessionId) ?? 0;
     this.closing.add(sessionId);
     this.connectedSessions.delete(sessionId);
     this.pendingResizes.delete(sessionId);
     const queue = this.writeQueues.get(sessionId);
     if (queue) { queue.cancelled = true; queue.chunks = []; queue.chars = 0; }
+    const ftp = this.ftpSessions.has(sessionId);
+    const local = this.localSessions.has(sessionId);
     try {
-      await invoke("ssh_disconnect", { sessionId, generation });
+      await invoke(ftp ? "ftp_disconnect" : local ? "local_pty_disconnect" : "ssh_disconnect", { sessionId, generation });
     } finally {
       if (this.connectionGenerations.get(sessionId) === generation) {
         this.handlers.delete(sessionId);
+        this.ftpSessions.delete(sessionId);
+        this.localSessions.delete(sessionId);
         this.writeQueues.delete(sessionId);
         this.closing.delete(sessionId);
       }
@@ -193,32 +224,77 @@ export class TauriDriver implements Driver {
   }
 
   // ===== SFTP 文件传输 =====
+  private remoteCommand(sessionId: string, sftpCommand: string, ftpCommand: string): string {
+    return this.ftpSessions.has(sessionId) ? ftpCommand : sftpCommand;
+  }
   sftpCanonicalize(sessionId: string, path: string, generation?: number) {
-    return invoke<string>("sftp_canonicalize", { sessionId, generation: generation ?? this.currentGeneration(sessionId), path });
+    return invoke<string>(this.remoteCommand(sessionId, "sftp_canonicalize", "ftp_canonicalize"), { sessionId, generation: generation ?? this.currentGeneration(sessionId), path });
   }
   sftpList(sessionId: string, path: string, generation?: number) {
-    return invoke<RemoteFileEntry[]>("sftp_list", { sessionId, generation: generation ?? this.currentGeneration(sessionId), path });
+    return invoke<RemoteFileEntry[]>(this.remoteCommand(sessionId, "sftp_list", "ftp_list"), { sessionId, generation: generation ?? this.currentGeneration(sessionId), path });
   }
   sftpRead(sessionId: string, path: string, generation?: number) {
-    return invoke<FileContent>("sftp_read", { sessionId, generation: generation ?? this.currentGeneration(sessionId), path });
+    return invoke<FileContent>(this.remoteCommand(sessionId, "sftp_read", "ftp_read"), { sessionId, generation: generation ?? this.currentGeneration(sessionId), path });
   }
   sftpReadTransfer(sessionId: string, path: string, generation?: number) {
-    return invoke<FileContent>("sftp_read_transfer", { sessionId, generation: generation ?? this.currentGeneration(sessionId), path });
+    return invoke<FileContent>(this.remoteCommand(sessionId, "sftp_read_transfer", "ftp_read_transfer"), { sessionId, generation: generation ?? this.currentGeneration(sessionId), path });
   }
   sftpWrite(sessionId: string, path: string, data: string, generation?: number) {
-    return invoke<number>("sftp_write", { sessionId, generation: generation ?? this.currentGeneration(sessionId), path, data });
+    return invoke<number>(this.remoteCommand(sessionId, "sftp_write", "ftp_write"), { sessionId, generation: generation ?? this.currentGeneration(sessionId), path, data });
   }
   sftpWriteNew(sessionId: string, path: string, data: string, generation?: number) {
-    return invoke<number>("sftp_write_new", { sessionId, generation: generation ?? this.currentGeneration(sessionId), path, data });
+    return invoke<number>(this.remoteCommand(sessionId, "sftp_write_new", "ftp_write_new"), { sessionId, generation: generation ?? this.currentGeneration(sessionId), path, data });
   }
   sftpRename(sessionId: string, from: string, to: string, generation?: number, overwrite = false) {
-    return invoke<void>("sftp_rename", { sessionId, generation: generation ?? this.currentGeneration(sessionId), from, to, overwrite });
+    return invoke<void>(this.remoteCommand(sessionId, "sftp_rename", "ftp_rename"), { sessionId, generation: generation ?? this.currentGeneration(sessionId), from, to, overwrite });
   }
   sftpRemove(sessionId: string, path: string, isDir: boolean, generation?: number) {
-    return invoke<void>("sftp_remove", { sessionId, generation: generation ?? this.currentGeneration(sessionId), path, isDir });
+    return invoke<void>(this.remoteCommand(sessionId, "sftp_remove", "ftp_remove"), { sessionId, generation: generation ?? this.currentGeneration(sessionId), path, isDir });
   }
   sftpCreate(sessionId: string, path: string, isDir: boolean, generation?: number) {
-    return invoke<void>("sftp_create", { sessionId, generation: generation ?? this.currentGeneration(sessionId), path, isDir });
+    return invoke<void>(this.remoteCommand(sessionId, "sftp_create", "ftp_create"), { sessionId, generation: generation ?? this.currentGeneration(sessionId), path, isDir });
+  }
+
+  async ftpConnectCompanion(sshSessionId: string, protocol: TransferProtocol): Promise<string> {
+    if (protocol === "sftp") return sshSessionId;
+    await this.ftpDisconnectCompanion(sshSessionId);
+    const sessionId = `${sshSessionId}::ftp`;
+    const generation = (this.companionGenerations.get(sessionId) ?? 0) + 1;
+    this.companionGenerations.set(sessionId, generation);
+    this.connectionGenerations.set(sessionId, generation);
+    this.ftpSessions.add(sessionId);
+    try {
+      await this.ensureListeners();
+      await invoke("ftp_connect_companion", { sshSessionId, protocol, generation });
+    } catch (error) {
+      this.connectionGenerations.delete(sessionId);
+      this.ftpSessions.delete(sessionId);
+      this.connectedSessions.delete(sessionId);
+      this.handlers.delete(sessionId);
+      throw error;
+    }
+    this.ftpCompanions.set(sshSessionId, { sessionId, generation, protocol });
+    return sessionId;
+  }
+
+  async ftpDisconnectCompanion(sshSessionId: string): Promise<void> {
+    const companion = this.ftpCompanions.get(sshSessionId);
+    if (!companion) return;
+    this.ftpCompanions.delete(sshSessionId);
+    this.ftpSessions.delete(companion.sessionId);
+    this.connectedSessions.delete(companion.sessionId);
+    this.pendingResizes.delete(companion.sessionId);
+    try {
+      await invoke("ftp_disconnect", {
+        sessionId: companion.sessionId,
+        generation: companion.generation,
+      });
+    } catch {
+      // SSH 已断开时后端可能已经清理掉辅助会话，关闭流程不应因此失败。
+    } finally {
+      this.connectionGenerations.delete(companion.sessionId);
+      this.handlers.delete(companion.sessionId);
+    }
   }
 
   // ===== 本地文件系统 =====
@@ -300,8 +376,13 @@ export class TauriDriver implements Driver {
       listen<{ watch: ProcessWatchStatus }>("process://watch", (e) => {
         listener({ type: "update", watch: e.payload.watch });
       }),
-      listen<{ watch: ProcessWatchStatus; notified: boolean }>("process://finished", (e) => {
-        listener({ type: "finished", watch: e.payload.watch, notified: e.payload.notified });
+      listen<{ watch: ProcessWatchStatus; notified: boolean; foreground: boolean }>("process://finished", (e) => {
+        listener({
+          type: "finished",
+          watch: e.payload.watch,
+          notified: e.payload.notified,
+          foreground: e.payload.foreground,
+        });
       }),
     ]);
     void registers.then((fns) => {
@@ -324,5 +405,14 @@ export class TauriDriver implements Driver {
   }
   secretRemove(id: string) {
     return invoke<void>("secret_remove", { id });
+  }
+  keyPassphraseSet(id: string, passphrase: string, host: string, port: number, username: string) {
+    return invoke<void>("key_passphrase_set", { id, passphrase, host, port, username });
+  }
+  keyPassphraseHas(id: string) {
+    return invoke<boolean>("key_passphrase_has", { id });
+  }
+  keyPassphraseRemove(id: string) {
+    return invoke<void>("key_passphrase_remove", { id });
   }
 }

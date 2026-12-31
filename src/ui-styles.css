@@ -1,0 +1,313 @@
+/* ============================================================
+   MSSH · 经典框架精修
+   外轮廓柔和收口，分栏边界无缝贴合；内部控件按层级使用克制圆角，
+   通过轻描边、柔和底色与清晰焦点态提升质感，不改变原有布局。
+   ============================================================ */
+
+/* ---------- 分栏拖拽条：边界由面板自身内描边呈现，拖动时只亮起主色 ---------- */
+.resize-handle.vertical.side-handle,
+.resize-handle.vertical.right-handle {
+  width: 6px;
+  margin: 0 -3px;
+  z-index: 6;
+  background: transparent;
+  overflow: hidden;
+}
+.resize-handle.vertical.side-handle::before,
+.resize-handle.vertical.right-handle::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background .14s ease, box-shadow .14s ease;
+  pointer-events: none;
+}
+.resize-handle.vertical.side-handle:hover,
+.resize-handle.vertical.side-handle[data-resize-handle-active],
+.resize-handle.vertical.right-handle:hover,
+.resize-handle.vertical.right-handle[data-resize-handle-active] {
+  background: transparent;
+}
+.resize-handle.vertical.side-handle:hover::before,
+.resize-handle.vertical.side-handle[data-resize-handle-active]::before,
+.resize-handle.vertical.right-handle:hover::before,
+.resize-handle.vertical.right-handle[data-resize-handle-active]::before {
+  background: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.resize-handle.vertical.side-handle.is-hidden,
+.resize-handle.vertical.right-handle.is-hidden {
+  width: 0;
+  margin-left: 0;
+  margin-right: 0;
+  pointer-events: none;
+  border: 0;
+}
+.right-handle .resize-line,
+.side-handle .resize-line,
+.right-handle-grip {
+  display: none;
+}
+
+/* ---------- 顶栏：柔和底面、轻量选中态 ---------- */
+.topbar .icon-btn {
+  border-radius: 6px;
+  transition: background .14s ease, color .14s ease, box-shadow .14s ease;
+}
+.topbar .icon-btn.panel-toggle.on {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.topbar-tabs-slot .wtab {
+  padding: 0 12px;
+  gap: 8px;
+}
+.topbar-tabs-slot .wtab.active {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 13%, transparent);
+}
+.window-controls { gap: 3px; }
+.win-btn { border-radius: var(--r-sm); }
+.win-btn.close:hover { border-radius: var(--r-sm); }
+
+/* ---------- 侧栏：轻渐变底面，导航与列表统一小圆角 ---------- */
+.sidebar-root {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--sidebar) 86%, var(--panel)), var(--sidebar) 34%);
+  box-shadow: inset -1px 0 0 color-mix(in srgb, var(--line) 72%, transparent);
+}
+.monitor-root {
+  box-shadow: inset 1px 0 0 color-mix(in srgb, var(--line) 72%, transparent);
+}
+.side-new {
+  border-radius: var(--r-md);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-soft) 88%, var(--panel)), var(--accent-soft));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--panel) 55%, transparent);
+}
+.side-new > svg {
+  box-sizing: content-box;
+  width: 14px;
+  height: 14px;
+  padding: 4px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.side-new:hover {
+  box-shadow: 0 3px 10px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.side-nav { gap: 3px; }
+.side-nav-item {
+  padding: 0 8px;
+  border-radius: var(--r-md);
+}
+.side-nav-item.on {
+  box-shadow: none;
+  font-weight: 600;
+}
+.side-nav-item svg { transition: color .14s ease; }
+.side-nav-item:hover svg,
+.side-nav-item.on svg { color: var(--accent); }
+.cmd-search-box { border-radius: var(--r-lg); }
+.cmd-search-row { border-radius: var(--r-sm); }
+.side-divider { background: color-mix(in srgb, var(--line) 82%, transparent); }
+.dir-head { transition: background .12s ease, color .12s ease; }
+.dir-head:hover { color: var(--text); }
+.session-item.active::before { border-radius: 999px; left: 4px; }
+.session-type { border-radius: var(--r-sm); background: color-mix(in srgb, var(--card) 55%, transparent); }
+.ctx-menu { border-radius: var(--r-lg); padding: 6px; }
+.ctx-menu button { border-radius: var(--r-sm); }
+.ctx-menu button:hover { color: var(--text); background: color-mix(in srgb, var(--accent-soft) 55%, var(--line-soft)); }
+
+/* ---------- 空状态：更聚焦的引导卡片 ---------- */
+.empty-illustration { filter: drop-shadow(0 8px 20px rgba(16, 24, 40, .06)); }
+.empty-recent {
+  padding: 8px;
+  border-radius: var(--r-xl);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .04), 0 10px 28px color-mix(in srgb, var(--text) 7%, transparent);
+}
+.empty-recent-row { border-radius: var(--r-lg); }
+.empty-recent-row:hover { background: color-mix(in srgb, var(--accent-soft) 78%, var(--card)); }
+.empty-recent-dot { box-shadow: 0 0 0 2px color-mix(in srgb, var(--line) 75%, transparent); }
+.empty-state .btn.primary {
+  height: 38px;
+  padding: 0 18px;
+  border-radius: var(--r-md);
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+/* ---------- 文件面板：控件柔和，列与面板边界仍保持贴合 ---------- */
+.tf-path-edit {
+  border-radius: var(--r-sm);
+  background: var(--card);
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+.tf-path-edit:focus-within { box-shadow: 0 0 0 2px var(--accent-soft); }
+.tf-nav-up,
+.tf-path-copy,
+.tf-path-go,
+.tf-path-copy-btn { border-radius: var(--r-sm); }
+.tf-row {
+  border-radius: var(--r-sm);
+  transition: background .12s ease, color .12s ease;
+}
+.tf-row:hover { background: color-mix(in srgb, var(--line-soft) 82%, var(--card)); }
+.tf-row.selected:hover { background: color-mix(in srgb, var(--accent-soft) 90%, var(--accent)); }
+.tf-row-quick { border-radius: var(--r-sm); }
+.tf-context { border-radius: var(--r-lg); padding: 6px; }
+.tf-context-item { border-radius: var(--r-sm); }
+.tf-drop-hint { border-radius: var(--r-md); }
+
+/* ---------- 悬浮小窗：适度圆角与克制的层次投影 ---------- */
+.floating-window {
+  box-shadow: 0 18px 44px rgba(16, 24, 40, .16), 0 4px 12px rgba(16, 24, 40, .07);
+}
+.floating-head {
+  background: linear-gradient(180deg, var(--panel), color-mix(in srgb, var(--panel) 94%, var(--bg)));
+}
+.floating-close { border-radius: 6px; }
+
+/* 传输记录 */
+.transfers-chip {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+}
+.transfers-chip.on { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 10%, transparent); }
+.transfers-empty-ico {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--r-lg);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.transfer-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 86px;
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+.transfer-item.is-running { border-color: color-mix(in srgb, var(--accent) 28%, var(--line)); }
+.transfer-item.is-error { border-color: color-mix(in srgb, var(--danger) 24%, var(--line)); }
+.transfer-item:hover { box-shadow: var(--shadow-sm); }
+.transfer-dir { border-radius: var(--r-md); }
+.transfer-progress i { border-radius: 999px; }
+
+/* 进程监控 */
+.pw-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
+  transition: border-color .14s ease, box-shadow .14s ease, background .14s ease;
+}
+.pw-item:hover { box-shadow: var(--shadow-sm); }
+.pw-empty > svg {
+  box-sizing: content-box;
+  padding: 10px;
+  margin-bottom: 4px;
+  border-radius: var(--r-lg);
+  background: var(--line-soft);
+}
+.pw-input { border-radius: var(--r-md); background: var(--card); }
+.pw-done-check {
+  box-sizing: content-box;
+  width: 15px;
+  height: 15px;
+  padding: 4px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--success) 13%, transparent);
+}
+.pw-progress { border-radius: 999px; }
+
+/* ---------- 右侧资源监控：卡片轻层次，不改动分栏结构 ---------- */
+.mon-stat,
+.mon-section { border-radius: var(--r-lg); }
+.mon-stat {
+  background: linear-gradient(180deg, var(--card), color-mix(in srgb, var(--card) 95%, var(--bg)));
+}
+.mon-section { transition: border-color .14s ease; }
+.mon-section:hover { border-color: color-mix(in srgb, var(--accent) 18%, var(--line)); }
+.mon-bar,
+.mon-bar i { border-radius: 999px; }
+.mon-badge { border-radius: var(--r-sm); }
+
+/* ---------- 全局命令栏与弹窗：与控件层级一致 ---------- */
+.gb-target-btn,
+.gb-hist-btn,
+.gb-send { border-radius: var(--r-md); }
+.gb-popover { border-radius: var(--r-lg); }
+.gb-row { border-radius: var(--r-md); }
+.gb-row-icon { border-radius: var(--r-sm); }
+.modal { border-radius: var(--r-xl); }
+.modal-head {
+  background: linear-gradient(180deg, var(--popover), color-mix(in srgb, var(--popover) 95%, var(--bg)));
+}
+.modal-foot {
+  background: color-mix(in srgb, var(--line-soft) 72%, var(--panel));
+}
+.seg,
+.radio-row,
+.shortcut-item,
+.keycap { border-radius: var(--r-md); }
+.theme-item,
+.repo-row,
+.repo-editor,
+.close-choice,
+.brand-preview-box,
+.term-preview { border-radius: var(--r-lg); }
+.theme-swatch { border-radius: var(--r-md); }
+.theme-save-row,
+.theme-css-editor,
+.fingerprint,
+.hostkey-warn { border-radius: var(--r-md); }
+.settings-nav button { border-radius: var(--r-md); }
+.toast { border-radius: var(--r-lg); }
+
+/* ---------- 统一授权确认弹窗：本地文件访问 / SSH 凭据使用 ---------- */
+.app-confirm-dialog .modal-body { padding-top: 18px; }
+.app-confirm-lead {
+  display: flex; align-items: flex-start; gap: 12px; padding: 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line));
+  border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--accent-soft) 48%, var(--card));
+}
+.app-confirm-lead.warning {
+  border-color: color-mix(in srgb, var(--warn) 30%, var(--line));
+  background: color-mix(in srgb, var(--warn) 8%, var(--card));
+}
+.app-confirm-icon {
+  width: 38px; height: 38px; flex: none; display: grid; place-items: center;
+  border-radius: var(--r-md); background: var(--accent-soft); color: var(--accent);
+}
+.app-confirm-lead.warning .app-confirm-icon {
+  background: color-mix(in srgb, var(--warn) 15%, var(--card));
+  color: var(--warn);
+}
+.app-confirm-copy { flex: 1; min-width: 0; }
+.app-confirm-message { margin: 0 0 5px; font-size: var(--text-sm); font-weight: 600; line-height: 1.65; }
+.app-confirm-hint { margin: 0; line-height: 1.65; }
+.app-confirm-detail-wrap { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.app-confirm-detail-label { color: var(--muted); font-size: var(--text-xs); font-weight: 600; }
+.app-confirm-detail { margin: 0; padding: 10px 12px; border-radius: var(--r-md); user-select: text; }
+
+/* ---------- 新建连接里的本地终端说明 ---------- */
+.local-shell-note {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line));
+  border-radius: var(--r-lg);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent-soft) 70%, var(--card)), color-mix(in srgb, var(--accent-soft) 42%, var(--card)));
+}
+.local-shell-icon {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-md);
+  background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 84%, #fff), var(--accent));
+  color: var(--accent-contrast);
+  box-shadow: 0 4px 10px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.local-shell-note b { display: block; font-size: var(--text-sm); color: var(--text); }
+.local-shell-note small { display: block; margin-top: 3px; color: var(--muted); font-size: var(--text-xs); line-height: 1.55; }

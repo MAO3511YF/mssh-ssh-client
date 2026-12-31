@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
-import { Copy, Minus, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, Settings2, Square, X } from "lucide-react";
+import { ArrowUpDown, Copy, ListChecks, Minus, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, Settings2, Square, X } from "lucide-react";
 import { useAppStore, shutdownAllSessions } from "./store";
 import { matchShortcut } from "./shortcuts";
 import { OPEN_EDITOR_EVENT } from "./runtime";
@@ -17,10 +17,15 @@ import { Toast } from "./components/Toast";
 import { EmptyState } from "./components/EmptyState";
 import { CloseDialog } from "./components/CloseDialog";
 import { HostKeyDialog } from "./components/HostKeyDialog";
+import { UserConfirmDialog } from "./components/UserConfirmDialog";
 import { WindowOverlay } from "./components/WindowOverlay";
 import { DeleteFolderDialog, DeleteSessionDialog, RenameDialog } from "./components/LibraryDialogs";
+import { TransfersPanel } from "./components/TransfersPanel";
+import { ProcessMonitorWindow } from "./components/ProcessMonitorWindow";
+import type { FloatingAnchor } from "./components/FloatingWindow";
 import {
-  hideWindow, isTauri, minimizeWindow, onNativeCloseRequested, quitWindow, toggleMaximize,
+  hideWindow, isTauri, isWindowMaximized, keepWindowReachable, minimizeWindow,
+  onNativeCloseRequested, onWindowMaximizedChange, quitWindow, startWindowDrag, toggleMaximize,
   type WindowState,
 } from "./windowControl";
 
@@ -42,6 +47,15 @@ export default function App() {
   const [themeId, setThemeId] = useState(() => loadTheme().id);
   const [windowState, setWindowState] = useState<WindowState>("normal");
   const [maximized, setMaximized] = useState(false);
+  /** 顶栏按钮下方的小型悬浮窗口位置（null 表示关闭） */
+  const [transferAnchor, setTransferAnchor] = useState<FloatingAnchor | null>(null);
+  const [processAnchor, setProcessAnchor] = useState<FloatingAnchor | null>(null);
+  /** 顶栏标签插槽：单窗格时把标签栏 portal 到顶栏，和窗口开关排成一行 */
+  const [tabsSlot, setTabsSlot] = useState<HTMLDivElement | null>(null);
+  const runningTransfers = useAppStore((s) =>
+    s.transfers.reduce((count, item) => count + (item.status === "running" ? 1 : 0), 0));
+  const processCompletedCount = useAppStore((s) => s.processCompletedCount);
+  const clearProcessCompleted = useAppStore((s) => s.clearProcessCompleted);
   const preferences = useAppStore((s) => s.preferences);
   const layout = useAppStore((s) => s.layout);
   const setRightCollapsed = useAppStore((s) => s.setRightCollapsed);
@@ -50,6 +64,7 @@ export default function App() {
   const activeId = useAppStore((s) => s.activeId);
   const sessions = useAppStore((s) => s.sessions);
   const hostKeyPrompt = useAppStore((s) => s.hostKeyPrompt);
+  const appConfirmPrompt = useAppStore((s) => s.appConfirmPrompt);
   useEffect(() => {
     const syncInert = () => {
       const blocked = dialog.kind !== "none" || windowState !== "normal" || !!document.querySelector(".modal-overlay");
@@ -68,6 +83,7 @@ export default function App() {
 
   const rightRef = useRef<import("react-resizable-panels").ImperativePanelHandle>(null);
   const leftRef = useRef<import("react-resizable-panels").ImperativePanelHandle>(null);
+  const topbarRef = useRef<HTMLElement>(null);
 
   // 展开/收起动画：只在点击开关的短暂窗口内给面板挂 flex-grow 过渡类。
   // 库的尺寸通知来自 layout state（不是 CSS 渲染宽度），过渡中途 onResize 不会收到中间值，
@@ -81,13 +97,48 @@ export default function App() {
     animTimer.current = window.setTimeout(() => { setAnimating(null); animTimer.current = null; }, 240);
   };
 
-  // 右侧监控面板由顶栏按钮控制：折叠状态由面板实例驱动，尺寸变化再回写 store（见 onResize）
+  // 右侧资源监控由顶栏按钮控制：折叠状态由面板实例驱动，尺寸变化再回写 store
   const lastRightSize = useRef(22);
-  const flipRight = () => animatePanel("right", () => {
+  const toggleRightPanel = () => {
     const p = rightRef.current;
-    if (p?.isCollapsed()) p.resize(lastRightSize.current);
-    else p?.collapse();
-  });
+    if (!p) return;
+    if (p.isCollapsed()) {
+      animatePanel("right", () => p.resize(lastRightSize.current));
+    } else {
+      animatePanel("right", () => p.collapse());
+    }
+  };
+
+  const anchorFromEvent = (event: ReactMouseEvent<HTMLButtonElement>): FloatingAnchor => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    return {
+      top: Math.round(rect.bottom) + 6,
+      right: Math.max(8, Math.round(window.innerWidth - rect.right)),
+    };
+  };
+  const toggleTransferPopup = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (transferAnchor) {
+      setTransferAnchor(null);
+      return;
+    }
+    setProcessAnchor(null);
+    setTransferAnchor(anchorFromEvent(event));
+  };
+  const toggleProcessPopup = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (processAnchor) {
+      setProcessAnchor(null);
+      return;
+    }
+    setTransferAnchor(null);
+    clearProcessCompleted();
+    setProcessAnchor(anchorFromEvent(event));
+  };
+  // 打开正式弹窗（设置、新建连接等）时收起顶栏悬浮小窗，避免层级冲突。
+  useEffect(() => {
+    if (dialog.kind === "none") return;
+    setTransferAnchor(null);
+    setProcessAnchor(null);
+  }, [dialog.kind]);
 
   // 左侧栏同监控面板：顶栏按钮控制折叠，尺寸变化回写 store
   const lastLeftSize = useRef(20);
@@ -111,16 +162,73 @@ export default function App() {
   // 窗口控制：Tauri 走原生，浏览器预览走可见模拟
   const doMinimize = () => { void minimizeWindow().then((ok) => { if (!ok) setWindowState("minimized"); }); };
   const doMaximize = () => {
-    const wasMax = maximized;
-    void toggleMaximize().then(() => {
-      setMaximized(isTauri() ? !wasMax : Boolean(document.fullscreenElement));
-    });
+    void toggleMaximize()
+      .then(() => isWindowMaximized())
+      .then((value) => setMaximized(value));
   };
-  // 浏览器预览下全屏状态变化时同步按钮图标
+  // 同步原生窗口最大化 / 贴靠状态；浏览器预览仍用全屏事件模拟
   useEffect(() => {
-    const onChange = () => setMaximized(Boolean(document.fullscreenElement));
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void onWindowMaximizedChange((value) => {
+      if (!disposed) setMaximized(value);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    const onChange = () => { if (!isTauri()) setMaximized(Boolean(document.fullscreenElement)); };
     document.addEventListener("fullscreenchange", onChange);
-    return () => document.removeEventListener("fullscreenchange", onChange);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      document.removeEventListener("fullscreenchange", onChange);
+    };
+  }, []);
+  // 拖到任务栏下方 / 屏幕外侧时自动把顶栏拉回可见区域，避免窗口“拖不动”
+  useEffect(() => {
+    let disposed = false;
+    let dispose: (() => void) | undefined;
+    void keepWindowReachable().then((fn) => {
+      if (disposed) fn();
+      else dispose = fn;
+    });
+    return () => {
+      disposed = true;
+      dispose?.();
+    };
+  }, []);
+  // 顶栏空白区域显式发起原生拖动；按钮、标签、输入框保持各自交互。
+  // 标签栏通过 portal 进入顶栏，React 合成事件不会沿 DOM 冒泡到 header，
+  // 所以这里用原生监听，才能覆盖 portal 出来的空白标签区。
+  useEffect(() => {
+    const element = topbarRef.current;
+    if (!element) return;
+    const interactive = (target: EventTarget | null): boolean => {
+      const node = target as HTMLElement | null;
+      if (!node) return true;
+      return !!node.closest(
+        "button, input, textarea, select, a, [role='button'], [data-no-drag], .wtab, .tabbar-actions, .window-controls",
+      );
+    };
+    const handleMouseDown = (event: MouseEvent) => {
+      if (event.button !== 0 || event.defaultPrevented) return;
+      // 双击的第二下不再发起拖动，留给 dblclick 做最大化 / 还原切换
+      if (event.detail > 1) return;
+      if (interactive(event.target)) return;
+      if (!isTauri()) return;
+      event.preventDefault();
+      void startWindowDrag();
+    };
+    const handleDoubleClick = (event: MouseEvent) => {
+      if (interactive(event.target)) return;
+      doMaximize();
+    };
+    element.addEventListener("mousedown", handleMouseDown);
+    element.addEventListener("dblclick", handleDoubleClick);
+    return () => {
+      element.removeEventListener("mousedown", handleMouseDown);
+      element.removeEventListener("dblclick", handleDoubleClick);
+    };
   }, []);
   // 退出前先优雅断开所有会话：置 "正在退出" 标记（屏蔽重连提示），再逐个走 SSH 断开，
   // 避免服务器侧留下半开连接、也避免退出瞬间闪一条"正在重新连接"。
@@ -212,7 +320,7 @@ export default function App() {
 
   return (
     <div
-      className="app"
+      className={`app ${maximized ? "is-maximized" : ""}`}
       // 全局禁用 webview 原生右键菜单（含"打印 / 检查"等），侧栏自定义菜单照常工作
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -253,7 +361,7 @@ export default function App() {
 
           <Panel order={2} defaultSize={80} minSize={30} className="pg-main">
             {/* 顶栏只覆盖主区与监控区，从侧栏右边缘开始；侧栏自己占满整个左侧高度 */}
-            <header className="topbar">
+            <header className="topbar" ref={topbarRef}>
               <button
                 className={`icon-btn panel-toggle ${layout.leftCollapsed ? "" : "on"}`}
                 onClick={flipLeft}
@@ -263,15 +371,46 @@ export default function App() {
               >
                 {layout.leftCollapsed ? <PanelLeft size={16} /> : <PanelLeftClose size={16} />}
               </button>
+              <div className="topbar-tabs-slot" ref={setTabsSlot} />
               <div className="topbar-right">
                 <button
-                  className={`icon-btn panel-toggle ${layout.rightCollapsed ? "" : "on"}`}
-                  onClick={flipRight}
-                  title={layout.rightCollapsed ? "显示监控面板" : "隐藏监控面板"}
-                  aria-label={layout.rightCollapsed ? "显示监控面板" : "隐藏监控面板"}
+                  className={`icon-btn panel-toggle ${!layout.rightCollapsed ? "on" : ""}`}
+                  onClick={toggleRightPanel}
+                  title="资源监控"
+                  aria-label="资源监控"
                   aria-pressed={!layout.rightCollapsed}
                 >
                   {layout.rightCollapsed ? <PanelRight size={16} /> : <PanelRightClose size={16} />}
+                </button>
+                <button
+                  className={`icon-btn panel-toggle transfer-toggle ${transferAnchor ? "on" : ""}`}
+                  data-floating-toggle="transfers"
+                  onClick={toggleTransferPopup}
+                  title="传输记录"
+                  aria-label="传输记录"
+                  aria-haspopup="dialog"
+                  aria-expanded={!!transferAnchor}
+                >
+                  <ArrowUpDown size={16} />
+                  {runningTransfers > 0 && (
+                    <span className="topbar-badge" aria-hidden="true">{runningTransfers > 99 ? "99+" : runningTransfers}</span>
+                  )}
+                </button>
+                <button
+                  className={`icon-btn panel-toggle process-toggle ${processAnchor ? "on" : ""}`}
+                  data-floating-toggle="process"
+                  onClick={toggleProcessPopup}
+                  title={processCompletedCount > 0 ? `进程监控 · 前台已完成 ${processCompletedCount} 个` : "进程监控"}
+                  aria-label={processCompletedCount > 0 ? `进程监控，前台已完成 ${processCompletedCount} 个` : "进程监控"}
+                  aria-haspopup="dialog"
+                  aria-expanded={!!processAnchor}
+                >
+                  <ListChecks size={16} />
+                  {processCompletedCount > 0 && (
+                    <span className="topbar-badge complete" aria-hidden="true">
+                      {processCompletedCount > 99 ? "99+" : processCompletedCount}
+                    </span>
+                  )}
                 </button>
                 <button className="icon-btn" onClick={() => setDialog({ kind: "settings" })} title="设置"><Settings2 size={16} /></button>
                 <div className="window-controls">
@@ -287,13 +426,19 @@ export default function App() {
               {workspaces.length === 0 ? (
                 <EmptyState onNew={() => setDialog({ kind: "new" })} />
               ) : (
-                <WorkspaceView />
+                <WorkspaceView tabsSlot={tabsSlot} />
               )}
             </main>
             <GlobalCommandBar />
           </Panel>
 
-          {/* 右侧监控面板默认收起，只由顶栏按钮控制，没有可拖拽的收缩条 */}
+          {/* 右侧监控面板：顶栏按钮负责展开/收起，展开后可用分隔条拖动调宽 */}
+          <PanelResizeHandle
+            className={`resize-handle vertical right-handle ${layout.rightCollapsed ? "is-hidden" : ""}`}
+          >
+            <div className="resize-line" />
+            <span className="right-handle-grip" aria-hidden="true" />
+          </PanelResizeHandle>
           <Panel
             ref={rightRef}
             order={3}
@@ -309,7 +454,7 @@ export default function App() {
             className={`pg-monitor ${animating === "right" || animating === "both" ? "panel-animating" : ""}`}
           >
             <MonitorPanel
-              sessionId={activeWs?.runtimeId ?? null}
+              sessionId={activeWs?.session.type === "ssh" ? activeWs.runtimeId : null}
               host={activeWs?.session.host}
               status={activeWs?.status}
               statusMessage={activeWs?.statusMessage}
@@ -317,6 +462,15 @@ export default function App() {
           </Panel>
         </PanelGroup>
       </div>
+
+      {transferAnchor && (
+        <TransfersPanel anchor={transferAnchor} onClose={() => setTransferAnchor(null)} />
+      )}
+      <ProcessMonitorWindow
+        open={!!processAnchor}
+        anchor={processAnchor}
+        onClose={() => setProcessAnchor(null)}
+      />
 
       {dialog.kind === "new" && <SessionDialog onClose={closeDialog} />}
       {dialog.kind === "edit" && editingSession && <SessionDialog editing={editingSession} onClose={closeDialog} />}
@@ -354,6 +508,7 @@ export default function App() {
       {dialog.kind === "settings" && <SettingsDialog currentId={themeId} onApply={setThemeId} onClose={closeDialog} />}
       {dialog.kind === "close" && <CloseDialog onClose={closeDialog} onQuit={doQuit} onHide={doHide} />}
       {hostKeyPrompt && <HostKeyDialog />}
+      {appConfirmPrompt && <UserConfirmDialog />}
       {windowState !== "normal" && <WindowOverlay state={windowState} onRestore={restoreWindow} />}
       <Toast />
     </div>

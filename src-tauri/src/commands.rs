@@ -18,43 +18,102 @@ use crate::model::{
     SessionConfig, StatusPayload,
 };
 use crate::ssh::EventSink;
-use crate::{fs_local, monitor, sftp, ssh};
+use crate::{fs_local, ftp, local_terminal, monitor, sftp, ssh};
 
-#[cfg(windows)]
-fn native_confirm_owned(owner: *mut std::ffi::c_void, title: &str, message: &str) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IDOK, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
-    };
-    fn wide(value: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(value)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+/// 面向用户的授权确认统一走应用内主题弹窗，不再使用系统 MessageBox。
+struct PendingAppConfirm {
+    sender: tokio::sync::oneshot::Sender<bool>,
+}
+
+static APP_CONFIRMS: LazyLock<Mutex<HashMap<String, PendingAppConfirm>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const APP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppConfirmPayload {
+    id: String,
+    kind: String,
+    title: String,
+    message: String,
+    detail: Option<String>,
+    hint: Option<String>,
+    tone: String,
+    confirm_label: String,
+    cancel_label: String,
+}
+
+#[derive(Clone, Serialize)]
+struct AppConfirmDismissPayload {
+    id: String,
+}
+
+fn next_app_confirm_id(kind: &str) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("confirm-{kind}-{nanos:x}-{seq:x}")
+}
+
+/// 通知前端显示统一授权弹窗并异步等待选择；超时、连接取消或界面
+/// 不可用时一律返回 false（失败关闭），不会静默同意敏感操作。
+async fn ask_app_confirm(app: AppHandle, prompt: AppConfirmPayload) -> bool {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<bool>();
+    match APP_CONFIRMS.lock() {
+        Ok(mut prompts) => {
+            prompts.insert(prompt.id.clone(), PendingAppConfirm { sender });
+        }
+        Err(_) => return false,
     }
-    let title = wide(title);
-    let message = wide(message);
-    let result = unsafe {
-        MessageBoxW(
-            owner,
-            message.as_ptr(),
-            title.as_ptr(),
-            // 连接确认来自 Rust 后台线程：必须挂到主窗口并强制置顶/抢前台，
-            // 否则弹窗会落在主窗口后面，前台看着就是一直「连接中」。
-            MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
-        )
+
+    struct Cleanup {
+        app: AppHandle,
+        id: String,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Ok(mut prompts) = APP_CONFIRMS.lock() {
+                prompts.remove(&self.id);
+            }
+            let _ = self.app.emit(
+                "app://confirm-dismiss",
+                AppConfirmDismissPayload {
+                    id: self.id.clone(),
+                },
+            );
+        }
+    }
+    let _cleanup = Cleanup {
+        app: app.clone(),
+        id: prompt.id.clone(),
     };
-    result == IDOK
+
+    if app.emit("app://confirm-prompt", prompt).is_err() {
+        return false;
+    }
+    match tokio::time::timeout(APP_CONFIRM_TIMEOUT, receiver).await {
+        Ok(Ok(accept)) => accept,
+        _ => false,
+    }
 }
 
-#[cfg(windows)]
-fn native_confirm(title: &str, message: &str) -> bool {
-    native_confirm_owned(std::ptr::null_mut(), title, message)
-}
-
-#[cfg(not(windows))]
-fn native_confirm(_title: &str, _message: &str) -> bool {
-    false
+/// 前端主题确认弹窗的「允许 / 取消」回传入口。
+#[tauri::command]
+pub fn app_confirm_respond(id: String, accept: bool) -> Result<(), String> {
+    let pending = APP_CONFIRMS
+        .lock()
+        .map_err(|_| "授权确认队列已损坏".to_string())?
+        .remove(&id);
+    match pending {
+        Some(pending) => {
+            let _ = pending.sender.send(accept);
+            Ok(())
+        }
+        None => Err("授权确认已失效（可能已超时或操作已取消）".to_string()),
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -73,7 +132,7 @@ static CREDENTIAL_APPROVALS: LazyLock<Mutex<CredentialApprovals>> = LazyLock::ne
         .unwrap_or_default();
     Mutex::new(approvals)
 });
-static LOCAL_ACCESS_PROMPT_LOCK: Mutex<()> = Mutex::new(());
+static LOCAL_ACCESS_PROMPT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static DENIED_LOCAL_ACCESS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 /// 用户已在文件面板成功浏览过的本地目录。其直接子文件的上传读取 / 下载写入
@@ -93,7 +152,10 @@ fn save_credential_approvals(approvals: &CredentialApprovals) -> Result<(), Stri
     std::fs::write(path, body).map_err(|e| e.to_string())
 }
 
-fn ensure_credential_approval(config: &SessionConfig) -> Result<Option<String>, String> {
+async fn ensure_credential_approval(
+    app: &AppHandle,
+    config: &SessionConfig,
+) -> Result<Option<String>, String> {
     let is_private_key = config.auth_method.eq_ignore_ascii_case("key")
         || config.auth_method.eq_ignore_ascii_case("privateKey");
     let is_agent = config.auth_method.eq_ignore_ascii_case("agent");
@@ -133,18 +195,36 @@ fn ensure_credential_approval(config: &SessionConfig) -> Result<Option<String>, 
     if approved {
         return Ok(is_private_key.then_some(credential));
     }
-    let message = format!(
-        "允许 MSSH 使用{}连接 {}@{}:{} 吗？\n\n此授权只对该主机、端口、用户和凭据生效。",
-        if is_private_key {
-            format!("私钥 {credential}")
-        } else {
-            "SSH agent".to_string()
+    let accepted = ask_app_confirm(
+        app.clone(),
+        AppConfirmPayload {
+            id: next_app_confirm_id("credential"),
+            kind: "credential".into(),
+            title: "SSH 凭据使用授权".into(),
+            message: format!(
+                "允许 MSSH 使用{}连接 {}@{}:{} 吗？",
+                if is_private_key {
+                    "此私钥"
+                } else {
+                    " SSH agent "
+                },
+                config.username,
+                config.host,
+                config.port,
+            ),
+            detail: Some(if is_private_key {
+                credential.clone()
+            } else {
+                "SSH agent".to_string()
+            }),
+            hint: Some("此授权只对该主机、端口、用户和凭据生效。".into()),
+            tone: "warning".into(),
+            confirm_label: "允许使用".into(),
+            cancel_label: "取消".into(),
         },
-        config.username,
-        config.host,
-        config.port,
-    );
-    if !native_confirm("SSH 凭据使用授权", &message) {
+    )
+    .await;
+    if !accepted {
         return Err("用户取消私钥或 agent 使用授权".into());
     }
     let mut approvals = CREDENTIAL_APPROVALS
@@ -316,24 +396,27 @@ fn local_access_approved(operation: &str, path: &Path, identity: &str) -> Result
         .any(|entry| local_approval_matches(entry, operation, path, identity)))
 }
 
-fn ensure_local_access(path: &str, operation: &str) -> Result<LocalAccess, String> {
+enum LocalAccessState {
+    Ready(LocalAccess),
+    NeedsPrompt(LocalAccess, String),
+}
+
+/// 只做同步的授权状态检查；需要用户确认时返回待确认项，由 async 命令发主题弹窗。
+fn local_access_state(path: &str, operation: &str) -> Result<LocalAccessState, String> {
     let follow_final = matches!(operation, "读取" | "浏览");
     let absolute = normalized_local_path(path, follow_final)?;
     let identity = fs_local::path_identity(&absolute).map_err(|error| error.to_string())?;
     if operation == "浏览" {
-        return Ok(LocalAccess {
+        return Ok(LocalAccessState::Ready(LocalAccess {
             path: absolute,
             identity,
-        });
+        }));
     }
     let identity_key = identity
         .as_ref()
         .map(fs_local::FileIdentity::approval_key)
         .unwrap_or_else(|| "missing".into());
     let binding = local_access_binding(operation, &absolute, &identity_key);
-    let _prompt_guard = LOCAL_ACCESS_PROMPT_LOCK
-        .lock()
-        .map_err(|_| "本地授权队列已损坏")?;
     if DENIED_LOCAL_ACCESS
         .lock()
         .map_err(|_| "本地授权拒绝表已损坏")?
@@ -342,27 +425,69 @@ fn ensure_local_access(path: &str, operation: &str) -> Result<LocalAccess, Strin
         return Err("用户已取消该路径的本地文件访问授权".into());
     }
     // 上传读取 / 下载写入 / 面板内新建，只要目标位于用户已成功浏览过的目录，
-    // 就视为用户已在界面中点选确认，不再逐文件弹系统授权框。
+    // 就视为用户已在界面中点选确认，不再逐文件弹授权框。
     // 文件身份仍在后续 fs_local 层强校验，防止授权后被替换。
     if matches!(operation, "读取" | "写入") && is_browsed_parent(&absolute) {
-        return Ok(LocalAccess {
+        return Ok(LocalAccessState::Ready(LocalAccess {
             path: absolute,
             identity,
-        });
+        }));
     }
     if local_access_approved(operation, &absolute, &identity_key)? {
-        return Ok(LocalAccess {
+        return Ok(LocalAccessState::Ready(LocalAccess {
             path: absolute,
             identity,
-        });
+        }));
     }
-    if !native_confirm(
-        "本地文件访问授权",
-        &format!(
-            "允许 MSSH 对以下路径执行{operation}操作吗？\n\n{}",
-            friendly_local_path(&absolute)
-        ),
-    ) {
+    Ok(LocalAccessState::NeedsPrompt(
+        LocalAccess {
+            path: absolute,
+            identity,
+        },
+        binding,
+    ))
+}
+
+async fn ensure_local_access(
+    app: &AppHandle,
+    path: &str,
+    operation: &str,
+) -> Result<LocalAccess, String> {
+    if let LocalAccessState::Ready(access) = local_access_state(path, operation)? {
+        return Ok(access);
+    }
+    // 授权弹窗必须串行：第一个确认写入授权表后，等待中的同路径请求
+    // 会在下面重新检查时直接通过，不会再弹第二次。
+    let _prompt_guard = LOCAL_ACCESS_PROMPT_LOCK.lock().await;
+    let (access, binding) = match local_access_state(path, operation)? {
+        LocalAccessState::Ready(access) => return Ok(access),
+        LocalAccessState::NeedsPrompt(access, binding) => (access, binding),
+    };
+    let display_path = friendly_local_path(&access.path);
+    let read_only = operation == "读取";
+    let confirm_label = match operation {
+        "读取" => "允许读取",
+        "写入" => "允许写入",
+        "重命名" => "允许重命名",
+        "删除" => "允许删除",
+        _ => "允许",
+    };
+    let accepted = ask_app_confirm(
+        app.clone(),
+        AppConfirmPayload {
+            id: next_app_confirm_id("local"),
+            kind: "local-access".into(),
+            title: "本地文件访问授权".into(),
+            message: format!("允许 MSSH 对以下路径执行{operation}操作吗？"),
+            detail: Some(display_path),
+            hint: Some("确认后 MSSH 会记住本次授权；取消后不会对该路径执行此操作。".into()),
+            tone: if read_only { "info" } else { "warning" }.into(),
+            confirm_label: confirm_label.into(),
+            cancel_label: "取消".into(),
+        },
+    )
+    .await;
+    if !accepted {
         let mut denied = DENIED_LOCAL_ACCESS
             .lock()
             .map_err(|_| "本地授权拒绝表已损坏")?;
@@ -385,20 +510,14 @@ fn ensure_local_access(path: &str, operation: &str) -> Result<LocalAccess, Strin
     if let Ok(mut denied) = DENIED_LOCAL_ACCESS.lock() {
         denied.remove(&binding);
     }
-    Ok(LocalAccess {
-        path: absolute,
-        identity,
-    })
+    Ok(access)
 }
 
-pub fn clear_local_denial(path: &str, operation: &str) -> Result<(), String> {
+fn clear_local_denial_unlocked(path: &str, operation: &str) -> Result<(), String> {
     if !matches!(operation, "浏览" | "读取" | "写入" | "重命名" | "删除") {
         return Err("未知的本地文件操作".into());
     }
     let absolute = normalized_local_path(path, matches!(operation, "浏览" | "读取"))?;
-    let _prompt_guard = LOCAL_ACCESS_PROMPT_LOCK
-        .lock()
-        .map_err(|_| "本地授权队列已损坏")?;
     let path = friendly_local_path(&absolute);
     if let Ok(mut denied) = DENIED_LOCAL_ACCESS.lock() {
         denied.retain(|entry| {
@@ -681,12 +800,65 @@ fn fill_stored_password(config: &mut SessionConfig) -> std::result::Result<(), S
     }
 }
 
+const KEY_PASSPHRASE_NAMESPACE: &str = "\u{1f}key-passphrase";
+
+fn key_passphrase_secret_id(id: &str) -> String {
+    format!("{id}{KEY_PASSPHRASE_NAMESPACE}")
+}
+
+/// 加密私钥口令与连接密码使用同一套 DPAPI 凭据库，但放在独立命名空间里，
+/// 避免覆盖同名连接的登录密码。前端只能写入、查询是否存在，无法取回明文。
+fn fill_stored_key_passphrase(config: &mut SessionConfig) -> std::result::Result<(), String> {
+    if config.auth_method != "privateKey" {
+        return Ok(());
+    }
+    let missing = config
+        .key_passphrase
+        .as_ref()
+        .map(|value| value.is_empty())
+        .unwrap_or(true);
+    if !missing {
+        return Ok(());
+    }
+    let credential_id = config.secret_id.as_deref().unwrap_or(&config.id);
+    match crate::secrets::get(&key_passphrase_secret_id(credential_id)) {
+        Ok(Some(credential)) => {
+            let binding = credential.binding;
+            if !binding.is_bound() {
+                return Err(format!(
+                    "连接「{}」的私钥口令由旧版本保存，缺少主机绑定保护。请编辑该连接重新输入私钥口令。",
+                    config.name
+                ));
+            }
+            if !config.host.eq_ignore_ascii_case(&binding.host)
+                || config.port != binding.port
+                || config.username != binding.username
+            {
+                return Err(format!(
+                    "拒绝使用已保存的私钥口令：它仅绑定 {}@{}:{}，本次连接是 {}@{}:{}。",
+                    binding.username,
+                    binding.host,
+                    binding.port,
+                    config.username,
+                    config.host,
+                    config.port
+                ));
+            }
+            config.key_passphrase = Some(credential.password);
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(error) => Err(format!("读取已保存的私钥口令失败: {error:#}")),
+    }
+}
+
 #[tauri::command]
 pub async fn ssh_connect(app: AppHandle, mut config: SessionConfig) -> Result<(), String> {
-    let sink = Arc::new(TauriSink(app));
+    let sink = Arc::new(TauriSink(app.clone()));
 
     fill_stored_password(&mut config)?;
-    if let Some(path) = ensure_credential_approval(&config)? {
+    fill_stored_key_passphrase(&mut config)?;
+    if let Some(path) = ensure_credential_approval(&app, &config).await? {
         config.private_key_path = Some(path);
     }
     ssh::connect(sink, config)
@@ -699,7 +871,8 @@ pub async fn ssh_connect(app: AppHandle, mut config: SessionConfig) -> Result<()
 pub async fn ssh_test(app: AppHandle, mut config: SessionConfig) -> Result<String, String> {
     // 测试的是表单当前值；密码为空时同样支持从凭据库取回（带绑定校验）
     fill_stored_password(&mut config)?;
-    if let Some(path) = ensure_credential_approval(&config)? {
+    fill_stored_key_passphrase(&mut config)?;
+    if let Some(path) = ensure_credential_approval(&app, &config).await? {
         config.private_key_path = Some(path);
     }
     let sink: Arc<dyn EventSink> = Arc::new(TestSink(app));
@@ -740,6 +913,265 @@ pub async fn ssh_disconnect(
     ssh::disconnect_generation(&sink, &session_id, generation)
         .await
         .map_err(|e| format!("{e:#}"))
+}
+
+// ===== 本地 PowerShell / CMD =====
+
+#[tauri::command]
+pub async fn local_pty_connect(app: AppHandle, config: SessionConfig) -> Result<(), String> {
+    let sink: Arc<dyn EventSink> = Arc::new(TauriSink(app));
+    local_terminal::connect(sink, config).map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn local_pty_write(
+    session_id: String,
+    generation: u64,
+    data: String,
+) -> Result<(), String> {
+    require_generation(generation)?;
+    local_terminal::write(&session_id, generation, &data).map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn local_pty_resize(
+    session_id: String,
+    generation: u64,
+    cols: u32,
+    rows: u32,
+) -> Result<(), String> {
+    require_generation(generation)?;
+    local_terminal::resize(&session_id, generation, cols, rows)
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn local_pty_disconnect(
+    app: AppHandle,
+    session_id: String,
+    generation: u64,
+) -> Result<(), String> {
+    require_generation(generation)?;
+    let sink: Arc<dyn EventSink> = Arc::new(TauriSink(app));
+    local_terminal::disconnect(&sink, &session_id, generation).map_err(|error| format!("{error:#}"))
+}
+
+// ===== 独立 FTP =====
+
+fn companion_ftp_port(protocol: &str) -> Result<u16, String> {
+    match protocol {
+        "ftp" | "ftps" => Ok(21),
+        "ftps-implicit" => Ok(990),
+        _ => Err(format!("不支持的 FTP/FTPS 协议模式: {protocol}")),
+    }
+}
+
+#[tauri::command]
+pub async fn ftp_connect(app: AppHandle, mut config: SessionConfig) -> Result<(), String> {
+    fill_stored_password(&mut config)?;
+    let sink: Arc<dyn EventSink> = Arc::new(TauriSink(app));
+    ftp::connect(sink, config)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn ftp_test(mut config: SessionConfig) -> Result<String, String> {
+    fill_stored_password(&mut config)?;
+    ftp::test_connection(&config)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// 从已连接的 SSH 会话派生同一主机上的 FTP/FTPS 文件会话。
+///
+/// 目标主机与用户名完全取自后端当前存活的 SSH 会话；密码只从 DPAPI 凭据库
+/// 取出并在 Rust 进程内使用，不经过 WebView。这样可以删掉独立的“新建文件传输”
+/// 入口，同时保持凭据不能被前端重定向到其它主机。
+#[tauri::command]
+pub async fn ftp_connect_companion(
+    app: AppHandle,
+    ssh_session_id: String,
+    protocol: String,
+    generation: u64,
+) -> Result<(), String> {
+    require_generation(generation)?;
+    let port = companion_ftp_port(&protocol)?;
+    let identity = ssh::companion_identity(&ssh_session_id).map_err(|error| format!("{error:#}"))?;
+    if !identity.auth_method.eq_ignore_ascii_case("password") {
+        return Err("当前 SSH 使用私钥或 agent 认证，没有可复用的 FTP/FTPS 登录密码。请改用密码认证的 SSH 连接，或在旧版文件传输连接中配置。".into());
+    }
+    let credential = crate::secrets::get(&identity.secret_id)
+        .map_err(|error| format!("读取已保存密码失败: {error:#}"))?
+        .ok_or_else(|| "当前 SSH 连接没有已保存的登录密码，无法连接 FTP/FTPS".to_string())?;
+    let binding = credential.binding;
+    if !binding.is_bound()
+        || !identity.host.eq_ignore_ascii_case(&binding.host)
+        || identity.port != binding.port
+        || identity.username != binding.username
+    {
+        return Err(
+            "SSH 连接保存的密码绑定与当前会话不一致，已拒绝复用到 FTP/FTPS".into(),
+        );
+    }
+    let config = SessionConfig {
+        id: format!("{ssh_session_id}::ftp"),
+        client_generation: generation,
+        kind: "transfer".into(),
+        name: "SSH 内置文件面板".into(),
+        host: identity.host,
+        port,
+        username: identity.username,
+        directory: String::new(),
+        auth_method: "password".into(),
+        password: Some(credential.password),
+        key_passphrase: None,
+        secret_id: None,
+        private_key_path: None,
+        protocol: Some(protocol),
+        local_shell: None,
+        color: None,
+        created_at: 0,
+        trust_new_host_key: false,
+        trust_changed_host_key: false,
+    };
+    let sink: Arc<dyn EventSink> = Arc::new(TauriSink(app));
+    ftp::connect(sink, config)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn ftp_disconnect(
+    app: AppHandle,
+    session_id: String,
+    generation: u64,
+) -> Result<(), String> {
+    require_generation(generation)?;
+    let sink: Arc<dyn EventSink> = Arc::new(TauriSink(app));
+    ftp::disconnect(sink, &session_id, generation)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn ftp_canonicalize(
+    session_id: String,
+    generation: u64,
+    path: String,
+) -> Result<String, String> {
+    require_generation(generation)?;
+    ftp::canonicalize(&session_id, generation, &path)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn ftp_list(
+    session_id: String,
+    generation: u64,
+    path: String,
+) -> Result<Vec<RemoteFileEntry>, String> {
+    require_generation(generation)?;
+    ftp::list(&session_id, generation, &path)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn ftp_read(
+    session_id: String,
+    generation: u64,
+    path: String,
+) -> Result<FileContent, String> {
+    require_generation(generation)?;
+    ftp::read(&session_id, generation, &path)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn ftp_read_transfer(
+    session_id: String,
+    generation: u64,
+    path: String,
+) -> Result<FileContent, String> {
+    require_generation(generation)?;
+    ftp::read_transfer(&session_id, generation, &path)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn ftp_write(
+    session_id: String,
+    generation: u64,
+    path: String,
+    data: String,
+) -> Result<u64, String> {
+    require_generation(generation)?;
+    ftp::write(&session_id, generation, &path, &data)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn ftp_write_new(
+    session_id: String,
+    generation: u64,
+    path: String,
+    data: String,
+) -> Result<u64, String> {
+    require_generation(generation)?;
+    ftp::write_new(&session_id, generation, &path, &data)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn ftp_rename(
+    session_id: String,
+    generation: u64,
+    from: String,
+    to: String,
+    overwrite: Option<bool>,
+) -> Result<(), String> {
+    require_generation(generation)?;
+    ftp::rename(
+        &session_id,
+        generation,
+        &from,
+        &to,
+        overwrite.unwrap_or(false),
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn ftp_remove(
+    session_id: String,
+    generation: u64,
+    path: String,
+    is_dir: bool,
+) -> Result<(), String> {
+    require_generation(generation)?;
+    ftp::remove(&session_id, generation, &path, is_dir)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn ftp_create(
+    session_id: String,
+    generation: u64,
+    path: String,
+    is_dir: bool,
+) -> Result<(), String> {
+    require_generation(generation)?;
+    ftp::create(&session_id, generation, &path, is_dir)
+        .await
+        .map_err(|error| format!("{error:#}"))
 }
 
 // ===== SFTP =====
@@ -904,17 +1336,18 @@ pub fn process_watch_list() -> Result<Vec<crate::process_watch::WatchStatus>, St
 
 // ===== 本地文件系统 =====
 
-async fn run_local_access<T, F>(path: &str, operation: &str, action: F) -> Result<T, String>
+async fn run_local_access<T, F>(
+    app: &AppHandle,
+    path: &str,
+    operation: &str,
+    action: F,
+) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce(LocalAccess) -> Result<T, String> + Send + 'static,
 {
-    let path = path.to_string();
-    let operation = operation.to_string();
-    tauri::async_runtime::spawn_blocking(move || {
-        let access = ensure_local_access(&path, &operation)?;
-        action(access)
-    })
+    let access = ensure_local_access(app, path, operation).await?;
+    tauri::async_runtime::spawn_blocking(move || action(access))
     .await
     .map_err(|error| format!("本地文件任务失败: {error}"))?
 }
@@ -984,14 +1417,13 @@ pub fn fs_desktop() -> String {
 
 #[tauri::command]
 pub async fn fs_clear_local_denial(path: String, operation: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || clear_local_denial(&path, &operation))
-        .await
-        .map_err(|error| format!("本地授权任务失败: {error}"))?
+    let _prompt_guard = LOCAL_ACCESS_PROMPT_LOCK.lock().await;
+    clear_local_denial_unlocked(&path, &operation)
 }
 
 #[tauri::command]
-pub async fn fs_exists(path: String) -> Result<bool, String> {
-    run_local_access(&path, "浏览", |access| {
+pub async fn fs_exists(app: AppHandle, path: String) -> Result<bool, String> {
+    run_local_access(&app, &path, "浏览", |access| {
         Ok(fs_local::exists_bound(
             access.path.to_string_lossy().as_ref(),
             access.identity.as_ref(),
@@ -1001,8 +1433,8 @@ pub async fn fs_exists(path: String) -> Result<bool, String> {
 }
 
 #[tauri::command]
-pub async fn fs_list(path: String) -> Result<Vec<RemoteFileEntry>, String> {
-    run_local_access(&path, "浏览", |access| {
+pub async fn fs_list(app: AppHandle, path: String) -> Result<Vec<RemoteFileEntry>, String> {
+    run_local_access(&app, &path, "浏览", |access| {
         let list = fs_local::list_bound(
             access.path.to_string_lossy().as_ref(),
             access.identity.as_ref(),
@@ -1021,8 +1453,8 @@ pub async fn fs_list(path: String) -> Result<Vec<RemoteFileEntry>, String> {
 }
 
 #[tauri::command]
-pub async fn fs_read(path: String) -> Result<FileContent, String> {
-    run_local_access(&path, "读取", |access| {
+pub async fn fs_read(app: AppHandle, path: String) -> Result<FileContent, String> {
+    run_local_access(&app, &path, "读取", |access| {
         let mut content = fs_local::read_bound(
             access.path.to_string_lossy().as_ref(),
             access.identity.as_ref(),
@@ -1044,8 +1476,13 @@ pub async fn fs_validate_upload(name: String, data: String) -> Result<(), String
 }
 
 #[tauri::command]
-pub async fn fs_write(path: String, data: String, create_new: Option<bool>) -> Result<u64, String> {
-    run_local_access(&path, "写入", move |access| {
+pub async fn fs_write(
+    app: AppHandle,
+    path: String,
+    data: String,
+    create_new: Option<bool>,
+) -> Result<u64, String> {
+    run_local_access(&app, &path, "写入", move |access| {
         let result = if create_new.unwrap_or(false) || access.identity.is_none() {
             fs_local::write_new(access.path.to_string_lossy().as_ref(), &data)
         } else {
@@ -1061,17 +1498,24 @@ pub async fn fs_write(path: String, data: String, create_new: Option<bool>) -> R
 }
 
 #[tauri::command]
-pub async fn fs_rename(from: String, to: String, overwrite: Option<bool>) -> Result<(), String> {
+pub async fn fs_rename(
+    app: AppHandle,
+    from: String,
+    to: String,
+    overwrite: Option<bool>,
+) -> Result<(), String> {
+    let from_access = ensure_local_access(&app, &from, "重命名")
+        .await
+        .map_err(|error| format!("重命名源授权失败: {error}"))?;
+    let to_access = ensure_local_access(&app, &to, "写入")
+        .await
+        .map_err(|error| format!("重命名目标授权失败: {error}"))?;
     tauri::async_runtime::spawn_blocking(move || {
-        let from = ensure_local_access(&from, "重命名")
-            .map_err(|error| format!("重命名源授权失败: {error}"))?;
-        let to = ensure_local_access(&to, "写入")
-            .map_err(|error| format!("重命名目标授权失败: {error}"))?;
         fs_local::rename_bound(
-            from.path.to_string_lossy().as_ref(),
-            to.path.to_string_lossy().as_ref(),
-            from.identity.as_ref(),
-            to.identity.as_ref(),
+            from_access.path.to_string_lossy().as_ref(),
+            to_access.path.to_string_lossy().as_ref(),
+            from_access.identity.as_ref(),
+            to_access.identity.as_ref(),
             overwrite.unwrap_or(false),
         )
         .map_err(|e| format!("{e:#}"))
@@ -1081,9 +1525,9 @@ pub async fn fs_rename(from: String, to: String, overwrite: Option<bool>) -> Res
 }
 
 #[tauri::command]
-pub async fn fs_remove(path: String, is_dir: bool) -> Result<(), String> {
+pub async fn fs_remove(app: AppHandle, path: String, is_dir: bool) -> Result<(), String> {
+    let access = ensure_local_access(&app, &path, "删除").await?;
     tauri::async_runtime::spawn_blocking(move || {
-        let access = ensure_local_access(&path, "删除")?;
         fs_local::remove_bound(
             access.path.to_string_lossy().as_ref(),
             is_dir,
@@ -1096,14 +1540,20 @@ pub async fn fs_remove(path: String, is_dir: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn fs_create(path: String, is_dir: bool) -> Result<(), String> {
-    run_local_access(&path, "写入", move |access| {
+pub async fn fs_create(app: AppHandle, path: String, is_dir: bool) -> Result<(), String> {
+    run_local_access(&app, &path, "写入", move |access| {
         fs_local::create_bound(
             access.path.to_string_lossy().as_ref(),
             is_dir,
             access.identity.as_ref(),
         )
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| format!("{e:#}"))?;
+        // 用户已明确创建这个目录，后续往该目录直接写入下载文件属于同一意图，
+        // 与在文件面板浏览过的目录等价，不再逐文件重复授权。
+        if is_dir {
+            remember_browsed_dir(&access.path);
+        }
+        Ok(())
     })
     .await
 }
@@ -1151,6 +1601,33 @@ pub fn secret_remove(id: String) -> Result<(), String> {
 #[tauri::command]
 pub fn secret_has(id: String) -> bool {
     crate::secrets::has(&id)
+}
+
+#[tauri::command]
+pub fn key_passphrase_set(
+    id: String,
+    passphrase: String,
+    host: String,
+    port: u16,
+    username: String,
+) -> Result<(), String> {
+    let binding = crate::secrets::SecretBinding {
+        host,
+        port,
+        username,
+    };
+    crate::secrets::set(&key_passphrase_secret_id(&id), &passphrase, binding)
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub fn key_passphrase_remove(id: String) -> Result<(), String> {
+    crate::secrets::remove(&key_passphrase_secret_id(&id)).map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub fn key_passphrase_has(id: String) -> bool {
+    crate::secrets::has(&key_passphrase_secret_id(&id))
 }
 
 #[cfg(test)]
@@ -1249,8 +1726,31 @@ mod tests {
     fn local_directory_browse_is_allowed_without_prompting() {
         let root = std::env::temp_dir().join(format!("mssh-browse-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let access = ensure_local_access(root.to_str().unwrap(), "浏览").unwrap();
+        let LocalAccessState::Ready(access) =
+            local_access_state(root.to_str().unwrap(), "浏览").unwrap()
+        else {
+            panic!("浏览目录不应需要授权确认");
+        };
         assert!(access.path.is_dir());
+        let _ = std::fs::remove_dir(root);
+    }
+
+    #[test]
+    fn local_mutation_needs_confirmation_with_a_stable_binding() {
+        let root = std::env::temp_dir().join(format!("mssh-prompt-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("report.txt");
+        std::fs::write(&file, b"report").unwrap();
+        let binding = match local_access_state(file.to_str().unwrap(), "删除").unwrap() {
+            LocalAccessState::NeedsPrompt(access, binding) => {
+                assert_eq!(access.path, normalized_local_path(file.to_str().unwrap(), false).unwrap());
+                binding
+            }
+            LocalAccessState::Ready(_) => panic!("未浏览目录内的删除操作必须经过授权确认"),
+        };
+        assert!(binding.starts_with("local-root|删除|"));
+        assert!(binding.ends_with("report.txt"));
+        let _ = std::fs::remove_file(file);
         let _ = std::fs::remove_dir(root);
     }
 
@@ -1263,15 +1763,18 @@ mod tests {
         let binding = local_access_binding("读取", &absolute, &identity.approval_key());
         DENIED_LOCAL_ACCESS.lock().unwrap().insert(binding.clone());
 
-        let error = ensure_local_access(root.to_str().unwrap(), "读取").unwrap_err();
+        let error = match local_access_state(root.to_str().unwrap(), "读取") {
+            Err(error) => error,
+            Ok(_) => panic!("已拒绝的路径不应再次进入授权确认"),
+        };
         assert!(error.contains("已取消"), "拒绝后不应再次弹窗: {error}");
 
-        clear_local_denial(root.to_str().unwrap(), "写入").unwrap();
+        clear_local_denial_unlocked(root.to_str().unwrap(), "写入").unwrap();
         assert!(
             DENIED_LOCAL_ACCESS.lock().unwrap().contains(&binding),
             " clearing a different operation must not clear this denial"
         );
-        clear_local_denial(root.to_str().unwrap(), "读取").unwrap();
+        clear_local_denial_unlocked(root.to_str().unwrap(), "读取").unwrap();
         assert!(!DENIED_LOCAL_ACCESS.lock().unwrap().contains(&binding));
         let _ = std::fs::remove_dir(root);
     }
@@ -1332,5 +1835,14 @@ mod tests {
         draft_save(dir.clone(), vec![]).unwrap();
         assert!(draft_load(dir.clone()).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn companion_ftp_uses_standard_ports_and_rejects_other_protocols() {
+        assert_eq!(companion_ftp_port("ftps").unwrap(), 21);
+        assert_eq!(companion_ftp_port("ftp").unwrap(), 21);
+        assert_eq!(companion_ftp_port("ftps-implicit").unwrap(), 990);
+        assert!(companion_ftp_port("sftp").is_err());
+        assert!(companion_ftp_port("http").is_err());
     }
 }

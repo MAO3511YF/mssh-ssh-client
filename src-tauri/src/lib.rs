@@ -1,5 +1,7 @@
 pub mod commands;
 pub mod fs_local;
+pub mod ftp;
+pub mod local_terminal;
 pub mod model;
 pub mod monitor;
 pub mod process_watch;
@@ -30,9 +32,9 @@ fn navigation_allowed(url: &Url) -> bool {
         && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
-/// 前端标题栏没有 data-tauri-drag-region（前端代码保持不变）。
-/// 由后端注入脚本给 .topbar 打上拖拽标记，这样无边框窗口仍可拖动，
-/// 而按钮、输入框等子元素保持可交互。
+/// 注入脚本：屏蔽 WebView2 的 navigator.clipboard 读取（统一走 Rust 剪贴板命令）。
+/// 窗口拖动已改由前端顶栏显式调用 startDragging，不再注入 data-tauri-drag-region，
+/// 避免两套拖拽逻辑同时触发导致窗口卡在边缘。
 const DRAG_REGION_SCRIPT: &str = r#"
 (function () {
   try {
@@ -49,26 +51,40 @@ const DRAG_REGION_SCRIPT: &str = r#"
       }
     }
   } catch (_) {}
-  function mark() {
-    var bar = document.querySelector('.topbar');
-    if (!bar) return false;
-    bar.setAttribute('data-tauri-drag-region', '');
-    var brand = bar.querySelector('.brand');
-    if (brand) brand.setAttribute('data-tauri-drag-region', '');
-    return true;
-  }
-  function observe() {
-    if (mark()) return;
-    var obs = new MutationObserver(function () { if (mark()) obs.disconnect(); });
-    obs.observe(document.documentElement || document, { childList: true, subtree: true });
-  }
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', observe);
-  } else {
-    observe();
-  }
 })();
 "#;
+
+/// 让不透明无边框窗口使用系统圆角，避免透明合成在高 DPI 下产生边缘漏色与异常点击区。
+/// Windows 10 上该调用会失败，可安全忽略。
+#[cfg(windows)]
+fn apply_native_window_chrome(window: &tauri::WebviewWindow) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    };
+    if let Ok(hwnd) = window.hwnd() {
+        let preference: i32 = DWMWCP_ROUND;
+        let border: u32 = DWMWA_COLOR_NONE;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as HWND,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &preference as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as HWND,
+                DWMWA_BORDER_COLOR as u32,
+                &border as *const u32 as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_native_window_chrome(_window: &tauri::WebviewWindow) {}
 
 /// 托盘图标：编译期直接内嵌 PNG，不依赖 default_window_icon()
 /// （本项目窗口是运行时创建的、tauri.conf 里 windows 为空，用内嵌字节最稳）。
@@ -103,9 +119,27 @@ pub fn run() {
             commands::ssh_connect,
             commands::ssh_test,
             commands::hostkey_respond,
+            commands::app_confirm_respond,
             commands::ssh_write,
             commands::ssh_resize,
             commands::ssh_disconnect,
+            commands::local_pty_connect,
+            commands::local_pty_write,
+            commands::local_pty_resize,
+            commands::local_pty_disconnect,
+            commands::ftp_connect,
+            commands::ftp_connect_companion,
+            commands::ftp_test,
+            commands::ftp_disconnect,
+            commands::ftp_canonicalize,
+            commands::ftp_list,
+            commands::ftp_read,
+            commands::ftp_read_transfer,
+            commands::ftp_write,
+            commands::ftp_write_new,
+            commands::ftp_rename,
+            commands::ftp_remove,
+            commands::ftp_create,
             commands::sftp_canonicalize,
             commands::sftp_list,
             commands::sftp_read,
@@ -138,18 +172,25 @@ pub fn run() {
             commands::secret_set,
             commands::secret_remove,
             commands::secret_has,
+            commands::key_passphrase_set,
+            commands::key_passphrase_remove,
+            commands::key_passphrase_has,
         ])
         .setup(|app| {
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("MSSH")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(960.0, 640.0)
                 .decorations(false)
+                // 不透明窗口：由系统直接裁出圆角，不引入透明边框、阴影留白或异常点击区。
+                .transparent(false)
+                .shadow(false)
                 .initialization_script(DRAG_REGION_SCRIPT)
                 .on_navigation(navigation_allowed)
                 .on_permission_request(|_, _| PermissionResponse::Deny)
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .build()?;
+            apply_native_window_chrome(&window);
 
             // ---- 系统托盘（右下角）----
             // 前端「隐藏到后台」只是 win.hide()，窗口会从任务栏消失，

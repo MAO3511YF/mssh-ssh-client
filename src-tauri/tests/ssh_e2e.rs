@@ -216,6 +216,16 @@ impl server::Handler for EchoServer {
         Ok(())
     }
 
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        _data: &[u8],
+        session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        let _ = session.channel_failure(channel);
+        Ok(())
+    }
+
     async fn data(
         &mut self,
         channel: ChannelId,
@@ -312,6 +322,16 @@ impl server::Handler for ControlServer {
         }
         Ok(())
     }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        _data: &[u8],
+        session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        let _ = session.channel_failure(channel);
+        Ok(())
+    }
 }
 
 fn config(id: &str, host: &str, port: u16) -> SessionConfig {
@@ -326,9 +346,11 @@ fn config(id: &str, host: &str, port: u16) -> SessionConfig {
         directory: "测试".into(),
         auth_method: "password".into(),
         password: Some(Zeroizing::new("secret".into())),
+        key_passphrase: None,
         secret_id: None,
         private_key_path: None,
         protocol: None,
+        local_shell: None,
         color: None,
         created_at: 0,
         trust_new_host_key: true,

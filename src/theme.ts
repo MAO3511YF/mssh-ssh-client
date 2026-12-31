@@ -2,6 +2,7 @@ export interface ThemePreset {
   id: string;
   name: string;
   vars: Record<string, string>;
+  css?: string;
 }
 
 /** 可编辑的颜色项定义（供主题设置页渲染） */
@@ -152,6 +153,8 @@ export const themes: ThemePreset[] = [
 
 const THEME_KEY = "mssh.v2.theme";
 const CUSTOM_KEY = "mssh.v2.theme.custom";
+const CUSTOM_CSS_KEY = "mssh.v2.theme.customCss";
+const CUSTOM_BASE_KEY = "mssh.v2.theme.customBase";
 const SAVED_KEY = "mssh.v2.theme.saved";
 
 /** 读取自定义 vars（若存在） */
@@ -169,7 +172,9 @@ export function loadSavedThemes(): ThemePreset[] {
   try {
     const raw = localStorage.getItem(SAVED_KEY);
     const list = raw ? JSON.parse(raw) as ThemePreset[] : [];
-    return Array.isArray(list) ? list.filter((t) => t && typeof t.id === "string" && typeof t.name === "string" && t.vars) : [];
+    return Array.isArray(list)
+      ? list.filter((t) => t && typeof t.id === "string" && typeof t.name === "string" && t.vars && (t.css === undefined || typeof t.css === "string"))
+      : [];
   } catch {
     return [];
   }
@@ -188,12 +193,13 @@ export function defaultTheme(): ThemePreset {
 }
 
 /** 把当前配色保存为可复用的主题 */
-export function saveTheme(name: string, vars: Record<string, string>, baseId?: string): ThemePreset {
+export function saveTheme(name: string, vars: Record<string, string>, baseId?: string, css?: string): ThemePreset {
   const base = allThemes().find((t) => t.id === baseId) ?? defaultTheme();
   const theme: ThemePreset = {
     id: `saved-${Date.now()}`,
     name: name.trim() || `自定义主题 ${loadSavedThemes().length + 1}`,
     vars: { ...base.vars, ...vars },
+    css: css?.trim() ? css : undefined,
   };
   const list = loadSavedThemes();
   list.push(theme);
@@ -208,9 +214,42 @@ export function removeSavedTheme(id: string) {
 
 export function loadTheme(): ThemePreset {
   const custom = loadCustomVars();
-  if (custom) return { id: "custom", name: "自定义", vars: { ...defaultTheme().vars, ...custom } };
-  const id = localStorage.getItem(THEME_KEY);
-  return allThemes().find((t) => t.id === id) ?? defaultTheme();
+  const activeId = localStorage.getItem(THEME_KEY);
+  const savedCss = localStorage.getItem(CUSTOM_CSS_KEY);
+  if (activeId === "custom" || custom || savedCss !== null) {
+    const baseId = localStorage.getItem(CUSTOM_BASE_KEY)
+      ?? (activeId && activeId !== "custom" ? activeId : DEFAULT_THEME_ID);
+    const base = allThemes().find((item) => item.id === baseId) ?? defaultTheme();
+    const css = savedCss !== null ? savedCss : (base.css ?? "");
+    return {
+      id: "custom",
+      name: "自定义",
+      vars: { ...base.vars, ...(custom ?? {}) },
+      css: css || undefined,
+    };
+  }
+  return allThemes().find((t) => t.id === activeId) ?? defaultTheme();
+}
+
+function applyCustomCss(css: string) {
+  let style = document.getElementById("mssh-user-theme-css") as HTMLStyleElement | null;
+  if (!style) {
+    style = document.createElement("style");
+    style.id = "mssh-user-theme-css";
+    document.head.appendChild(style);
+  }
+  style.textContent = css;
+}
+
+export function getCustomCss(): string {
+  return loadTheme().css ?? "";
+}
+
+/** 自定义状态所基于的预设；用于继续编辑颜色、重置或另存主题。 */
+export function getCustomBaseId(): string {
+  const activeId = localStorage.getItem(THEME_KEY);
+  if (activeId && activeId !== "custom") return activeId;
+  return localStorage.getItem(CUSTOM_BASE_KEY) ?? DEFAULT_THEME_ID;
 }
 
 /** 应用一份完整 vars 到 :root，并通知终端刷新 */
@@ -222,15 +261,38 @@ export function applyVars(vars: Record<string, string>) {
 
 export function applyTheme(theme: ThemePreset) {
   applyVars(theme.vars);
-  localStorage.setItem(THEME_KEY, theme.id);
-  localStorage.removeItem(CUSTOM_KEY);
+  if (theme.id === "custom") {
+    applyCustomCss(theme.css ?? "");
+    localStorage.setItem(THEME_KEY, "custom");
+    if (!localStorage.getItem(CUSTOM_BASE_KEY)) localStorage.setItem(CUSTOM_BASE_KEY, DEFAULT_THEME_ID);
+    if (localStorage.getItem(CUSTOM_CSS_KEY) === null && theme.css) {
+      localStorage.setItem(CUSTOM_CSS_KEY, theme.css);
+    }
+  } else {
+    applyCustomCss(theme.css ?? "");
+    localStorage.setItem(THEME_KEY, theme.id);
+    localStorage.removeItem(CUSTOM_KEY);
+    localStorage.removeItem(CUSTOM_CSS_KEY);
+    localStorage.removeItem(CUSTOM_BASE_KEY);
+  }
 }
 
 /** 应用自定义 vars（实时预览用），并持久化 */
 export function applyCustomVars(vars: Record<string, string>, baseId: string) {
   applyVars(vars);
   localStorage.setItem(CUSTOM_KEY, JSON.stringify(vars));
-  localStorage.setItem(THEME_KEY, baseId);
+  localStorage.setItem(CUSTOM_BASE_KEY, baseId);
+  localStorage.setItem(THEME_KEY, "custom");
+}
+
+/** 应用任意 CSS 代码；与当前颜色令牌一起作为自定义主题保存 */
+export function applyCustomCssTheme(css: string, vars: Record<string, string>, baseId: string) {
+  applyVars(vars);
+  applyCustomCss(css);
+  localStorage.setItem(CUSTOM_KEY, JSON.stringify(vars));
+  localStorage.setItem(CUSTOM_CSS_KEY, css);
+  localStorage.setItem(CUSTOM_BASE_KEY, baseId);
+  localStorage.setItem(THEME_KEY, "custom");
 }
 
 /** 读取当前 :root 上生效的全部可编辑颜色 */

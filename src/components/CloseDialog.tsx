@@ -32,11 +32,11 @@ export function CloseDialog({ onClose, onQuit, onHide }: Props) {
         <div className="close-choices">
           <button className="close-choice" onClick={() => choose("quit")}>
             <span className="close-choice-ico danger"><LogOut size={20} /></span>
-            <span className="close-choice-text"><b>退出程序</b><small>结束所有连接并关闭 MSSH</small></span>
+            <span className="close-choice-text"><b>退出程序</b></span>
           </button>
           <button className="close-choice" onClick={() => choose("tray")}>
             <span className="close-choice-ico accent"><MinusCircle size={20} /></span>
-            <span className="close-choice-text"><b>隐藏到后台</b><small>保持连接，从托盘继续运行</small></span>
+            <span className="close-choice-text"><b>隐藏到后台</b></span>
           </button>
         </div>
         <label className="close-remember">

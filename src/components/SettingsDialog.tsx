@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AppWindow, Check, Code2, FolderOpen, LayoutGrid, MousePointer2, Palette, Plus, RotateCcw, Terminal, Trash2, X } from "lucide-react";
 import {
-  allThemes, applyCustomVars, COLOR_GROUPS, COLOR_TOKENS, getEffectiveVars,
+  allThemes, applyCustomCssTheme, applyCustomVars, COLOR_GROUPS, COLOR_TOKENS, getCustomBaseId, getCustomCss, getEffectiveVars,
   removeSavedTheme, resetToPreset, saveTheme, themes, type ThemePreset,
 } from "../theme";
 import { useAppStore } from "../store";
@@ -52,12 +52,12 @@ function KeyCap({ value, onChange, requireModifier = false }: { value: string; o
   );
 }
 
-function ToggleRow({ label, desc, value, onChange }: {
+function ToggleRow({ label, value, onChange }: {
   label: string; desc?: string; value: boolean; onChange: (v: boolean) => void;
 }) {
   return (
     <div className="pref-row">
-      <div className="pref-info"><b>{label}</b>{desc && <span>{desc}</span>}</div>
+      <div className="pref-info"><b>{label}</b></div>
       <button
         className={`switch ${value ? "on" : ""}`}
         role="switch"
@@ -98,8 +98,13 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
   const dialogRef = useModal<HTMLDivElement>(onClose);
   const [tab, setTab] = useState<Tab>("theme");
   const [themeList, setThemeList] = useState<ThemePreset[]>(() => allThemes());
-  const [presetId, setPresetId] = useState(() => (allThemes().some((t) => t.id === currentId) ? currentId : allThemes()[0].id));
+  const [presetId, setPresetId] = useState(() => (
+    currentId === "custom"
+      ? "custom"
+      : allThemes().some((t) => t.id === currentId) ? currentId : allThemes()[0].id
+  ));
   const [vars, setVars] = useState<Record<string, string>>(() => getEffectiveVars());
+  const [cssDraft, setCssDraft] = useState(() => getCustomCss());
   const [savingTheme, setSavingTheme] = useState(false);
   const [themeName, setThemeName] = useState("");
   const [pickingDraftDir, setPickingDraftDir] = useState(false);
@@ -120,6 +125,7 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
   const pickPreset = (t: ThemePreset) => {
     setPresetId(t.id);
     setVars({ ...t.vars });
+    setCssDraft(t.css ?? "");
     resetToPreset(t.id);
     onApply(t.id);
   };
@@ -127,20 +133,24 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
     const next = { ...vars, [key]: value };
     setVars(next);
     setPresetId("custom");
-    applyCustomVars(next, themeList.find((t) => t.id === presetId)?.id ?? themes[0].id);
+    applyCustomVars(next, themeList.some((t) => t.id === presetId) ? presetId : getCustomBaseId());
     onApply("custom");
   };
   const doReset = () => {
-    const t = themeList.find((x) => x.id === presetId) ?? themes[0];
+    const baseId = themeList.some((x) => x.id === presetId) ? presetId : getCustomBaseId();
+    const t = themeList.find((x) => x.id === baseId) ?? themes[0];
     setVars({ ...t.vars });
+    setCssDraft(t.css ?? "");
     resetToPreset(t.id);
     onApply(t.id);
   };
   const doSaveTheme = () => {
-    const t = saveTheme(themeName, vars, themeList.find((x) => x.id === presetId)?.id);
+    const baseId = themeList.some((x) => x.id === presetId) ? presetId : getCustomBaseId();
+    const t = saveTheme(themeName, vars, baseId, cssDraft);
     setThemeList(allThemes());
     setPresetId(t.id);
     setVars({ ...t.vars });
+    setCssDraft(t.css ?? "");
     resetToPreset(t.id);
     onApply(t.id);
     setSavingTheme(false);
@@ -151,10 +161,18 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
     if (presetId === id) {
       setPresetId(themes[0].id);
       setVars({ ...themes[0].vars });
+      setCssDraft(themes[0].css ?? "");
       resetToPreset(themes[0].id);
       onApply(themes[0].id);
     }
     setThemeList(allThemes());
+  };
+  const applyCssDraft = (css = cssDraft) => {
+    const baseId = themeList.some((t) => t.id === presetId) ? presetId : getCustomBaseId();
+    applyCustomCssTheme(css, vars, baseId);
+    setPresetId("custom");
+    setCssDraft(css);
+    onApply("custom");
   };
   const setPref = <K extends keyof Preferences>(key: K, value: Preferences[K]) => setPreference(key, value);
   const pickDraftDir = async () => {
@@ -242,7 +260,7 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                   </div>
                   {savingTheme && (
                     <div className="theme-save-row">
-                      <input autoFocus value={themeName} placeholder="主题名称"
+                      <input autoFocus aria-label="主题名称" value={themeName}
                         onChange={(e) => setThemeName(e.target.value)}
                         onKeyDown={(e) => { if (e.key === "Enter") doSaveTheme(); if (e.key === "Escape") setSavingTheme(false); }}
                       />
@@ -277,6 +295,23 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                       </div>
                     ))}
                   </div>
+                </section>
+
+                <section className="theme-section">
+                  <div className="theme-section-head">
+                    <h3 className="theme-section-title">CSS</h3>
+                    <div className="theme-section-actions">
+                      <button className="btn primary tiny" onClick={() => applyCssDraft()}>应用 CSS</button>
+                      <button className="btn ghost tiny" onClick={() => applyCssDraft("")}>清除</button>
+                    </div>
+                  </div>
+                  <textarea
+                    className="theme-css-editor"
+                    aria-label="自定义 CSS"
+                    spellCheck={false}
+                    value={cssDraft}
+                    onChange={(e) => setCssDraft(e.target.value)}
+                  />
                 </section>
 
                 <section className="theme-section">
@@ -323,16 +358,16 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                     </select>
                   </div>
                   <div className="pref-row">
-                    <div className="pref-info"><b>自定义字体</b><span>直接填 font-family；系统没装的字体会被浏览器的兜底字体替换</span></div>
+                    <div className="pref-info"><b>自定义字体</b></div>
                     <input
                       className="pref-text"
+                      aria-label="终端自定义字体"
                       value={preferences.terminalFont}
-                      placeholder={TERMINAL_FONT_STACK}
                       onChange={(e) => setPref("terminalFont", e.target.value)}
                     />
                   </div>
                   <div className="pref-row">
-                    <div className="pref-info"><b>字号</b><span>单位 px，改完终端会自动重排行列</span></div>
+                    <div className="pref-info"><b>字号</b></div>
                     <input
                       className="pref-number" type="number" min={9} max={28} step={0.5}
                       value={preferences.terminalFontSize}
@@ -365,15 +400,14 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                         letterSpacing: `${preferences.brandSpacing}px`,
                       }}
                     >{preferences.brandText || "MSSH"}</span>
-                    <span className="brand-preview-tip">实时预览</span>
                   </div>
                   <div className="pref-row">
-                    <div className="pref-info"><b>文字内容</b><span>改成你喜欢的名称</span></div>
-                    <input className="pref-text" value={preferences.brandText} maxLength={24}
-                      onChange={(e) => setPref("brandText", e.target.value)} placeholder="MSSH" />
+                    <div className="pref-info"><b>文字内容</b></div>
+                    <input className="pref-text" aria-label="品牌文字内容" value={preferences.brandText} maxLength={24}
+                      onChange={(e) => setPref("brandText", e.target.value)} />
                   </div>
                   <div className="pref-row">
-                    <div className="pref-info"><b>字体</b><span>内置多款圆润可爱字体</span></div>
+                    <div className="pref-info"><b>字体</b></div>
                     <select className="pref-select" value={BRAND_FONTS.some((f) => f.value === preferences.brandFont) ? preferences.brandFont : "__custom"}
                       onChange={(e) => setPref("brandFont", e.target.value === "__custom" ? preferences.brandFont : e.target.value)}>
                       {BRAND_FONTS.map((f) => (
@@ -385,22 +419,22 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                     </select>
                   </div>
                   <div className="pref-row">
-                    <div className="pref-info"><b>自定义字体</b><span>直接填 font-family，留空则跟随上方预设</span></div>
-                    <input className="pref-text" value={preferences.brandFont} placeholder="例如 'Comic Sans MS', cursive"
+                    <div className="pref-info"><b>自定义字体</b></div>
+                    <input className="pref-text" aria-label="品牌自定义字体" value={preferences.brandFont}
                       onChange={(e) => setPref("brandFont", e.target.value)} />
                   </div>
                   <div className="pref-row">
-                    <div className="pref-info"><b>字号</b><span>单位 px</span></div>
+                    <div className="pref-info"><b>字号</b></div>
                     <input className="pref-number" type="number" min={10} max={40} value={preferences.brandFontSize}
                       onChange={(e) => setPref("brandFontSize", Math.max(10, Math.min(40, Number(e.target.value) || 13)))} />
                   </div>
                   <div className="pref-row">
-                    <div className="pref-info"><b>字间距</b><span>单位 px</span></div>
+                    <div className="pref-info"><b>字间距</b></div>
                     <input className="pref-number" type="number" min={-2} max={10} step={0.5} value={preferences.brandSpacing}
                       onChange={(e) => setPref("brandSpacing", Math.max(-2, Math.min(10, Number(e.target.value) || 0)))} />
                   </div>
                   <div className="pref-row">
-                    <div className="pref-info"><b>字重</b><span>越粗越醒目</span></div>
+                    <div className="pref-info"><b>字重</b></div>
                     <Choice
                       value={String(preferences.brandWeight)}
                       options={[
@@ -411,7 +445,7 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                     />
                   </div>
                   <div className="pref-row">
-                    <div className="pref-info"><b>颜色</b><span>关闭「跟随主题」可自定义</span></div>
+                    <div className="pref-info"><b>颜色</b></div>
                     <div className="pref-color-control">
                       <input className="pref-color" type="color"
                         value={/^#[0-9a-fA-F]{6}$/.test(preferences.brandColor) ? preferences.brandColor : "#c2185b"}
@@ -444,7 +478,7 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                 <section className="pref-section">
                   <h3 className="theme-section-title">分屏</h3>
                   <div className="pref-row">
-                    <div className="pref-info"><b>最大分屏数量</b><span>双击标签逐步分屏，最多拆到此处设置的窗格数</span></div>
+                    <div className="pref-info"><b>最大分屏数量</b></div>
                     <Choice
                       value={String(preferences.maxPanes ?? 4)}
                       options={[{ v: "2", label: "2 屏" }, { v: "3", label: "3 屏" }, { v: "4", label: "4 屏" }]}
@@ -470,11 +504,11 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                 <section className="pref-section">
                   <h3 className="theme-section-title">鼠标</h3>
                   <div className="pref-row">
-                    <div className="pref-info"><b>文件列表右键</b><span>右键单击文件时的行为</span></div>
+                    <div className="pref-info"><b>文件列表右键</b></div>
                     <Choice value={preferences.rightClick} options={[{ v: "menu", label: "更多操作" }, { v: "copyPath", label: "复制路径" }]} onChange={(v) => setPref("rightClick", v)} />
                   </div>
                   <div className="pref-row">
-                    <div className="pref-info"><b>终端右键粘贴</b><span>在终端内右键直接粘贴剪贴板内容</span></div>
+                    <div className="pref-info"><b>终端右键粘贴</b></div>
                     <button
                       className={`switch ${preferences.terminalRightPaste ? "on" : ""}`}
                       role="switch"
@@ -487,9 +521,9 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
 
                 <section className="pref-section">
                   <h3 className="theme-section-title">快捷键</h3>
-                  <div className="pref-row"><div className="pref-info"><b>搜索命令</b><span>打开工作台的命令仓库并聚焦搜索框</span></div><KeyCap value={preferences.search} onChange={(v) => setPref("search", v)} requireModifier /></div>
-                  <div className="pref-row"><div className="pref-info"><b>新建连接</b><span>任何界面下都生效</span></div><KeyCap value={preferences.newConnection} onChange={(v) => setPref("newConnection", v)} requireModifier /></div>
-                  <div className="pref-row"><div className="pref-info"><b>关闭标签</b><span>焦点在终端内时不拦截，避免占用 shell 的按键</span></div><KeyCap value={preferences.closeTab} onChange={(v) => setPref("closeTab", v)} /></div>
+                  <div className="pref-row"><div className="pref-info"><b>搜索命令</b></div><KeyCap value={preferences.search} onChange={(v) => setPref("search", v)} requireModifier /></div>
+                  <div className="pref-row"><div className="pref-info"><b>新建连接</b></div><KeyCap value={preferences.newConnection} onChange={(v) => setPref("newConnection", v)} requireModifier /></div>
+                  <div className="pref-row"><div className="pref-info"><b>关闭标签</b></div><KeyCap value={preferences.closeTab} onChange={(v) => setPref("closeTab", v)} /></div>
                   <button className="btn tiny pref-reset" onClick={() => { for (const k of Object.keys(DEFAULT_PREFERENCES) as (keyof Preferences)[]) setPref(k, DEFAULT_PREFERENCES[k] as never); }}><RotateCcw size={13} /> 恢复默认</button>
                 </section>
               </div>
@@ -524,7 +558,6 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                   <div className="pref-row">
                     <div className="pref-info">
                       <b>命令历史</b>
-                      <span>群发历史保存在本机，可能包含敏感参数，可随时清空</span>
                     </div>
                     <button className="btn tiny" onClick={() => { clearHistory(); showToast("命令历史已清空", "success"); }}>
                       <Trash2 size={13} /> 清空历史
@@ -550,7 +583,6 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                   <div className="pref-row">
                     <div className="pref-info">
                       <b>本地草稿保存路径</b>
-                      <span>草稿以 drafts.json 落盘。未选择时使用应用默认私有目录；更换目录时现有草稿会一起迁移过去。</span>
                       <span className="pref-path-current" title="当前生效的草稿保存目录">
                         当前：{draftDirResolved || "读取中…"}
                       </span>
@@ -571,7 +603,6 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                   <div className="pref-row">
                     <div className="pref-info">
                       <b>本地缓存</b>
-                      <span>远程文件元数据缓存以明文保存在本机，可随时清空；草稿请用上方路径管理</span>
                     </div>
                     <button className="btn tiny" onClick={() => { clearEditorCache(); showToast("远程文件缓存已清空", "success"); }}>
                       <Trash2 size={13} /> 清空缓存
@@ -582,7 +613,6 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                 <section className="pref-section">
                   <div className="theme-section-head">
                     <h3 className="theme-section-title">快捷键</h3>
-                    <span className="pref-hint">点击右侧按键可重新录制</span>
                   </div>
                   <div className="shortcut-grid">
                     {EDITOR_SHORTCUTS.map(({ id, label }) => (
@@ -605,7 +635,7 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                 <section className="pref-section">
                   <h3 className="theme-section-title">关闭窗口时</h3>
                   <div className="pref-row">
-                    <div className="pref-info"><b>关闭行为</b><span>点击右上角 X 时执行的动作</span></div>
+                    <div className="pref-info"><b>关闭行为</b></div>
                     <Choice
                       value={preferences.closeAction}
                       options={[
@@ -616,7 +646,6 @@ export function SettingsDialog({ onClose, currentId, onApply }: Props) {
                       onChange={(v) => setPref("closeAction", v)}
                     />
                   </div>
-                  <p className="pref-note">选择「每次询问」时，关闭会弹出提示，可勾选记住选择。</p>
                   <button className="btn tiny pref-reset" onClick={() => setPref("closeAction", DEFAULT_PREFERENCES.closeAction)}><RotateCcw size={13} /> 恢复默认</button>
                 </section>
               </div>

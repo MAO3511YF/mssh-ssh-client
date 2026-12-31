@@ -15,12 +15,14 @@ import type {
   SessionConfig,
   TabPane,
   Toast,
+  TransferRecord,
   Workspace,
   Preferences,
 } from "./types";
 import { DEFAULT_EDITOR_SHORTCUTS, DEFAULT_PREFERENCES } from "./types";
 import { DEFAULT_COMMANDS } from "./constants";
 import { mergeDraftFiles } from "./drafts";
+import { isTransferProtocol } from "./protocols";
 
 const SESSIONS_KEY = "mssh.v2.sessions";
 const FOLDERS_KEY = "mssh.v2.folders";
@@ -75,6 +77,8 @@ const sessionCancels = new Map<string, () => void>();
 let appShuttingDown = false;
 /** 打开工作区用的自增序号，保证同一毫秒内多次打开也得到唯一的 runtimeId */
 let openSeq = 0;
+/** 传输记录自增序号，配合时间戳生成运行期唯一 id */
+let transferSeq = 0;
 
 /** 该会话的掉线事件是否应被忽略（主动关闭或应用正在退出） */
 function isIntentionalClose(runtimeId: string): boolean {
@@ -106,16 +110,18 @@ function isSessionConfig(value: unknown): value is SessionConfig {
   const id = value.id as string;
   const host = value.host as string;
   if (!id || id.length > 256 || !host || host.length > 253) return false;
-  if (!Number.isInteger(value.port) || (value.port as number) < 1 || (value.port as number) > 65535) return false;
-  if (!["ssh", "transfer", "scp"].includes(value.type as string)) return false;
+  const type = value.type as string;
+  if (!["ssh", "transfer", "scp", "local"].includes(type)) return false;
+  if (!Number.isInteger(value.port) || (value.port as number) < (type === "local" ? 0 : 1) || (value.port as number) > 65535) return false;
   if (!["password", "privateKey", "agent", "none"].includes(value.authMethod as string)) return false;
   if (typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)) return false;
-  const optionalStrings = ["password", "secretId", "privateKeyPath", "color"] as const;
+  const optionalStrings = ["password", "keyPassphrase", "secretId", "privateKeyPath", "color", "localShell"] as const;
   if (optionalStrings.some((key) => value[key] !== undefined && typeof value[key] !== "string")) return false;
+  if (value.localShell !== undefined && !["powershell", "cmd"].includes(value.localShell as string)) return false;
   const optionalNumbers = ["clientGeneration"] as const;
   if (optionalNumbers.some((key) => value[key] !== undefined
     && (typeof value[key] !== "number" || !Number.isInteger(value[key]) || (value[key] as number) < 0))) return false;
-  if (value.protocol !== undefined && value.protocol !== "sftp" && value.protocol !== "ftp") return false;
+  if (value.protocol !== undefined && !isTransferProtocol(value.protocol)) return false;
   return true;
 }
 
@@ -234,8 +240,17 @@ function persistSessions(
         );
       });
     }
+    if (s.keyPassphrase && s.authMethod === "privateKey") {
+      void driver.keyPassphraseSet(s.id, s.keyPassphrase, s.host, s.port, s.username).catch((e) => {
+        onSecretError?.(
+          `连接「${s.name}」的私钥口令未能加密保存：${String(e)}。本次可用，下次需重新输入。`,
+          s.name,
+        );
+      });
+    }
     const {
       password: _plaintext,
+      keyPassphrase: _keyPlaintext,
       secretId: _secretId,
       trustNewHostKey: _trustNewHostKey,
       trustChangedHostKey: _trustChangedHostKey,
@@ -271,6 +286,18 @@ interface HostKeyPrompt {
   kind: "new" | "changed";
 }
 
+interface AppConfirmPrompt {
+  id: string;
+  kind: string;
+  title: string;
+  message: string;
+  detail?: string;
+  hint?: string;
+  tone: "info" | "warning";
+  confirmLabel: string;
+  cancelLabel: string;
+}
+
 interface AppState {
   sessions: SessionConfig[];
   workspaces: Workspace[];
@@ -285,6 +312,27 @@ interface AppState {
   commands: SavedCommand[];
   editorFiles: EditorFile[];
   remoteFiles: Record<string, RemoteFileEntry[]>;
+  /** 本次运行期间的上传 / 下载记录，供右侧传输列表分类查看 */
+  transfers: TransferRecord[];
+  /** 开始一次传输：返回记录 id，并把“进行中”条目插到最前 */
+  beginTransfer: (input: {
+    direction: TransferRecord["direction"];
+    name: string;
+    host: string;
+    source: string;
+    destination: string;
+    size?: number;
+  }) => string;
+  /** 结束一次传输：写入成功 / 失败状态、错误原因与实际大小 */
+  finishTransfer: (id: string, status: TransferRecord["status"], details?: { error?: string; size?: number }) => void;
+  /** 清空已结束的记录，进行中的任务保留 */
+  clearTransfers: () => void;
+  /** 前台完成的进程监控数量：直接显示在顶栏进程监控按钮的数字角标上 */
+  processCompletedCount: number;
+  /** 前台收到一次进程正常结束事件时累加角标 */
+  incrementProcessCompleted: () => void;
+  /** 用户打开进程监控窗口后清除未读数字角标 */
+  clearProcessCompleted: () => void;
   commandHistory: string[];
   globalDraft: string;
   toast: Toast | null;
@@ -301,6 +349,13 @@ interface AppState {
   confirmHostKey: (promptId?: string) => void;
   /** 用户在应用内弹窗点击「取消」 */
   dismissHostKey: (promptId?: string) => void;
+  /** 应用内统一授权确认框（本地文件访问 / SSH 凭据使用） */
+  appConfirmPrompt: AppConfirmPrompt | null;
+  appConfirmQueue: AppConfirmPrompt[];
+  presentAppConfirm: (prompt: AppConfirmPrompt) => void;
+  removeAppConfirm: (promptId: string) => void;
+  confirmAppPrompt: (promptId?: string) => void;
+  dismissAppPrompt: (promptId?: string) => void;
   // 会话
   upsertSession: (config: SessionConfig) => void;
   deleteSession: (id: string) => void;
@@ -373,15 +428,21 @@ interface AppState {
 function initialSessions(): SessionConfig[] {
   const stored = load<unknown>(SESSIONS_KEY, []);
   const sessions = Array.isArray(stored) ? stored : [];
-  const kept = sessions.filter((session): session is SessionConfig => isSessionConfig(session) && !session.id.startsWith("demo-"));
+  // builtin-local-* 是旧版侧栏快捷按钮自动写入的 PowerShell / CMD 入口；
+  // 现在本地终端只从「新建连接」创建（local-*），历史自动条目一并清掉。
+  const kept = sessions.filter((session): session is SessionConfig =>
+    isSessionConfig(session)
+    && !session.id.startsWith("demo-")
+    && !session.id.startsWith("builtin-local-"));
   // 老版本把密码明文写在 localStorage 里：迁移到加密存储并重写落盘副本
-  const hasPlaintextPassword = kept.some((s) => s.password);
+  const hasPlaintextPassword = kept.some((s) => s.password || s.keyPassphrase);
   const hasTransientFields = kept.some((s) => s.secretId !== undefined || s.trustNewHostKey !== undefined || s.trustChangedHostKey !== undefined);
   if (kept.length !== sessions.length || hasPlaintextPassword || hasTransientFields) {
     return persistSessions(kept, queueMigrationError);
   }
   return kept.map(({
     password: _plaintext,
+    keyPassphrase: _keyPlaintext,
     secretId: _secretId,
     trustNewHostKey: _trustNewHostKey,
     trustChangedHostKey: _trustChangedHostKey,
@@ -428,7 +489,7 @@ function startSession(
   sessionCancels.get(runtimeId)?.();
   closingSessions.delete(runtimeId);
   clearRemoteCwd(runtimeId);
-  configureRemoteCwd(runtimeId, { username: config.username, host: config.host });
+  if (config.type === "ssh") configureRemoteCwd(runtimeId, { username: config.username, host: config.host });
   sessionLog.delete(runtimeId);
   terminalRegistry.get(runtimeId)?.clear();
   // 断线事件与写入失败可能几乎同时到达；更关键的是打字时每个字符都会写失败，
@@ -445,6 +506,7 @@ function startSession(
   };
   const scheduleReconnect = (message: string, delay: number) => {
     if (cancelled || reconnecting || reconnectTimer !== null) return;
+    if (config.type === "local") return;
     // 用户主动关闭或程序正在退出：不重连、不提示
     if (isIntentionalClose(runtimeId)) return;
     if (!get().workspaces.some((w) => w.runtimeId === runtimeId)) return;
@@ -455,7 +517,7 @@ function startSession(
       reconnectTimer = null;
       if (cancelled || !get().workspaces.some((w) => w.runtimeId === runtimeId)) { reconnecting = false; return; }
       clearRemoteCwd(runtimeId);
-      configureRemoteCwd(runtimeId, { username: config.username, host: config.host });
+      if (config.type === "ssh") configureRemoteCwd(runtimeId, { username: config.username, host: config.host });
       sessionLog.delete(runtimeId);
       terminalRegistry.get(runtimeId)?.clear();
       // secretId 指向原始连接：后端据此从 DPAPI 凭据库取密码，前端始终拿不到明文
@@ -489,10 +551,14 @@ function startSession(
         if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
       }
       get().setStatus(sid, status, message);
-      if (status === "connected") void ensureRemoteHome(sid);
+      if (status === "connected" && config.type === "ssh") void ensureRemoteHome(sid);
     },
     onClosed: () => {
       clearRemoteCwd(runtimeId);
+      if (config.type === "local") {
+        get().setStatus(runtimeId, "closed");
+        return;
+      }
       // 主动关闭的会话：后端也会发 closed，这里必须直接忽略，
       // 否则用户关掉标签后还会看到「正在重新连接」的提示。
       if (cancelled || isIntentionalClose(runtimeId)) return;
@@ -506,6 +572,10 @@ function startSession(
     // 这是"看着连着却无法输入"的直接原因：必须提示并主动重连，而不是静默丢弃。
     onWriteError: (_sid: string, _error: string) => {
       if (cancelled || isIntentionalClose(runtimeId)) return;
+      if (config.type === "local") {
+        get().setStatus(runtimeId, "closed", "本地终端已退出，双击会话可重新打开");
+        return;
+      }
       if (!get().preferences.terminalAutoReconnect) {
         get().setStatus(runtimeId, "error", "命令未能送达，连接已断开");
         get().showToast("命令未能送达，连接已断开", "error");
@@ -531,7 +601,7 @@ function startSession(
   });
   // Monitor 必须复用：面板只按 sessionId 订阅一次，若重连时 dispose+new 一个新实例，
   // 旧订阅不会迁移过去，面板将永远停在"未连接"。实例只在首次创建，会话重连照常 tick 即可。
-  if (!monitorRegistry.has(runtimeId)) {
+  if (config.type === "ssh" && !monitorRegistry.has(runtimeId)) {
     monitorRegistry.set(runtimeId, new Monitor(runtimeId));
   }
 }
@@ -595,6 +665,43 @@ export const useAppStore = create<AppState>((set, get) => ({
   editorFiles: [],
   draftDirResolved: "",
   remoteFiles: loadRemoteFiles(),
+  transfers: [],
+  beginTransfer: (input) => {
+    const id = `transfer-${Date.now().toString(36)}-${++transferSeq}`;
+    const record: TransferRecord = {
+      ...input,
+      id,
+      status: "running",
+      startedAt: Date.now(),
+    };
+    set((state) => ({ transfers: [record, ...state.transfers].slice(0, 200) }));
+    return id;
+  },
+  finishTransfer: (id, status, details) => {
+    set((state) => ({
+      transfers: state.transfers.map((item) => (
+        item.id === id
+          ? {
+              ...item,
+              status,
+              error: details?.error,
+              size: details?.size ?? item.size,
+              finishedAt: Date.now(),
+            }
+          : item
+      )),
+    }));
+  },
+  clearTransfers: () => {
+    set((state) => ({ transfers: state.transfers.filter((item) => item.status === "running") }));
+  },
+  processCompletedCount: 0,
+  incrementProcessCompleted: () => {
+    set((state) => ({ processCompletedCount: state.processCompletedCount + 1 }));
+  },
+  clearProcessCompleted: () => {
+    set({ processCompletedCount: 0 });
+  },
   commandHistory: [],
   globalDraft: "",
   toast: null,
@@ -633,6 +740,40 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ hostKeyPrompt: next ?? null, hostKeyQueue: rest });
     void respondHostKey(hostKeyPrompt.id, false);
   },
+  appConfirmPrompt: null,
+  appConfirmQueue: [],
+  presentAppConfirm: (prompt) => {
+    const state = get();
+    if (state.appConfirmPrompt?.id === prompt.id || state.appConfirmQueue.some((p) => p.id === prompt.id)) return;
+    if (!state.appConfirmPrompt) {
+      set({ appConfirmPrompt: prompt });
+      return;
+    }
+    set({ appConfirmQueue: [...state.appConfirmQueue, prompt] });
+  },
+  removeAppConfirm: (promptId) => {
+    const { appConfirmPrompt, appConfirmQueue } = get();
+    if (appConfirmPrompt?.id === promptId) {
+      const [next, ...rest] = appConfirmQueue;
+      set({ appConfirmPrompt: next ?? null, appConfirmQueue: rest });
+    } else if (appConfirmQueue.some((p) => p.id === promptId)) {
+      set({ appConfirmQueue: appConfirmQueue.filter((p) => p.id !== promptId) });
+    }
+  },
+  confirmAppPrompt: (promptId) => {
+    const { appConfirmPrompt, appConfirmQueue } = get();
+    if (!appConfirmPrompt || (promptId && promptId !== appConfirmPrompt.id)) return;
+    const [next, ...rest] = appConfirmQueue;
+    set({ appConfirmPrompt: next ?? null, appConfirmQueue: rest });
+    void respondAppConfirm(appConfirmPrompt.id, true);
+  },
+  dismissAppPrompt: (promptId) => {
+    const { appConfirmPrompt, appConfirmQueue } = get();
+    if (!appConfirmPrompt || (promptId && promptId !== appConfirmPrompt.id)) return;
+    const [next, ...rest] = appConfirmQueue;
+    set({ appConfirmPrompt: next ?? null, appConfirmQueue: rest });
+    void respondAppConfirm(appConfirmPrompt.id, false);
+  },
 
   upsertSession: (config) => {
     // 改成密钥/agent/免密认证后，旧的密码凭据不再有用，立刻清掉避免长期残留
@@ -642,8 +783,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       void driver.secretSet(config.id, config.password, config.host, config.port, config.username)
         .catch((e) => get().showToast(`密码加密保存失败：${String(e)}`, "error"));
     }
+    if (config.authMethod !== "privateKey") {
+      void driver.keyPassphraseRemove(config.id).catch(() => {});
+    } else if (config.keyPassphrase) {
+      void driver.keyPassphraseSet(config.id, config.keyPassphrase, config.host, config.port, config.username)
+        .catch((e) => get().showToast(`私钥口令加密保存失败：${String(e)}`, "error"));
+    }
     const {
       password: _plaintext,
+      keyPassphrase: _keyPlaintext,
       secretId: _secretId,
       trustNewHostKey: _trustNewHostKey,
       trustChangedHostKey: _trustChangedHostKey,
@@ -660,6 +808,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   deleteSession: (id) => {
     // 连接删除时一并清掉它的加密密码，别在凭据库里留孤儿条目
     void driver.secretRemove(id).catch(() => {});
+    void driver.keyPassphraseRemove(id).catch(() => {});
     set((state) => {
       const sessions = state.sessions.filter((s) => s.id !== id);
       persistSessions(sessions, (m) => get().showToast(m, "error"));
@@ -682,14 +831,24 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   openWorkspace: (config, options) => {
-    if (config.password) {
-      const { password, secretId: _secretId, ...safeConfig } = config;
+    const {
+      password,
+      keyPassphrase,
+      secretId: _secretId,
+      ...safeConfig
+    } = config;
+    if (password) {
       void driver.secretSet(config.id, password, config.host, config.port, config.username)
         .then(() => get().openWorkspace(safeConfig, options))
         .catch((e) => get().showToast(`密码加密保存失败：${String(e)}`, "error"));
       return;
     }
-    const { secretId: _secretId, ...safeConfig } = config;
+    if (keyPassphrase) {
+      void driver.keyPassphraseSet(config.id, keyPassphrase, config.host, config.port, config.username)
+        .then(() => get().openWorkspace(safeConfig, options))
+        .catch((e) => get().showToast(`私钥口令加密保存失败：${String(e)}`, "error"));
+      return;
+    }
     config = safeConfig;
     const existing = options?.newSession
       ? undefined
@@ -719,8 +878,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       runtimeId,
       session: config,
       status: "idle",
-      // 连接只启动终端；本地盘必须用户主动展开文件面板后才访问。
-      filesOpen: false,
+      // SSH 建连后自动打开下方文件面板；FTP 本身就是文件会话，同样直接展开。
+      filesOpen: config.type !== "local",
     };
     set((state) => {
       const panes = state.panes.map((p, i) => (i === state.focusedPane
@@ -1098,12 +1257,18 @@ export const useAppStore = create<AppState>((set, get) => ({
   writeToWorkspace: (runtimeId, command, options) => {
     const ws = get().workspaces.find((w) => w.runtimeId === runtimeId);
     if (!ws) return false;
+    if (ws.session.type === "transfer" || ws.session.type === "scp") {
+      get().showToast("文件连接不能执行终端命令", "error");
+      return false;
+    }
     if (ws.status !== "connected") {
       get().showToast("该连接尚未就绪", "error");
       return false;
     }
-    if (/[\r\n]/.test(command)) noteRemoteCommand(runtimeId, null);
-    else noteRemoteCommand(runtimeId, command);
+    if (ws.session.type === "ssh") {
+      if (/[\r\n]/.test(command)) noteRemoteCommand(runtimeId, null);
+      else noteRemoteCommand(runtimeId, command);
+    }
     driver.write(runtimeId, command + "\r");
     // 群发时由调用方决定只记录一次历史，避免同一命令重复入栈
     if (options?.recordHistory !== false) get().pushHistory(command);
@@ -1185,6 +1350,63 @@ function initHostKeyBridge() {
   })();
 }
 initHostKeyBridge();
+
+interface AppConfirmPromptEvent {
+  id?: unknown;
+  kind?: unknown;
+  title?: unknown;
+  message?: unknown;
+  detail?: unknown;
+  hint?: unknown;
+  tone?: unknown;
+  confirmLabel?: unknown;
+  cancelLabel?: unknown;
+}
+
+async function respondAppConfirm(id: string, accept: boolean) {
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("app_confirm_respond", { id, accept });
+  } catch {
+    // 请求已超时、操作已取消或应用正在退出，无需处理
+  }
+}
+
+/**
+ * 统一授权确认事件桥：后端在本地文件授权 / SSH 凭据授权时发 app://confirm-prompt，
+ * 前端用与设置一致的主题弹窗展示，再把结果回传给正在等待的命令。
+ */
+function initAppConfirmBridge() {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  void (async () => {
+    try {
+      const { listen } = await import("@tauri-apps/api/event");
+      await listen<AppConfirmPromptEvent>("app://confirm-prompt", (event) => {
+        const p = event.payload;
+        if (!p || typeof p.id !== "string" || !p.id) return;
+        if (typeof p.title !== "string" || !p.title || typeof p.message !== "string" || !p.message) return;
+        useAppStore.getState().presentAppConfirm({
+          id: p.id,
+          kind: typeof p.kind === "string" ? p.kind : "confirm",
+          title: p.title,
+          message: p.message,
+          detail: typeof p.detail === "string" && p.detail ? p.detail : undefined,
+          hint: typeof p.hint === "string" && p.hint ? p.hint : undefined,
+          tone: p.tone === "warning" ? "warning" : "info",
+          confirmLabel: typeof p.confirmLabel === "string" && p.confirmLabel ? p.confirmLabel : "允许",
+          cancelLabel: typeof p.cancelLabel === "string" && p.cancelLabel ? p.cancelLabel : "取消",
+        });
+      });
+      await listen<{ id?: unknown }>("app://confirm-dismiss", (event) => {
+        const id = event.payload?.id;
+        if (typeof id === "string" && id) useAppStore.getState().removeAppConfirm(id);
+      });
+    } catch {
+      // 事件桥不可用时后端等待会超时并按取消处理，不会静默授权
+    }
+  })();
+}
+initAppConfirmBridge();
 
 /**
  * 退出程序前主动断开所有会话。
